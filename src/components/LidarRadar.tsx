@@ -18,6 +18,8 @@ interface LidarRadarProps {
   navGoal: Waypoint | null;
   mode: RadarViewMode;
   scanTick: number;
+  characterPos?: Waypoint | null;
+  followActive?: boolean;
   onSelectGoal?: (goal: Waypoint) => void;
 }
 
@@ -32,6 +34,8 @@ export function LidarRadar({
   navGoal,
   mode,
   scanTick,
+  characterPos,
+  followActive,
   onSelectGoal,
 }: LidarRadarProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -187,34 +191,75 @@ export function LidarRadar({
       ctx.stroke();
     }
 
-    // Start marker (green S)
-    const sx = toSx(startPoint.x);
-    const sy = toSy(startPoint.y);
-    ctx.fillStyle = '#059669';
-    ctx.beginPath();
-    ctx.arc(sx, sy, 8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#ecfdf5';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 9px ui-sans-serif, system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('S', sx, sy + 0.5);
+    // Detected exploration frontier clusters (cyan dots)
+    if (grid.frontiers.length > 0) {
+      ctx.fillStyle = '#06b6d4';
+      for (let i = 0; i < grid.frontiers.length; i++) {
+        const f = grid.frontiers[i];
+        ctx.beginPath();
+        ctx.arc(toSx(f.x), toSy(f.y), i === 0 ? 4.2 : 2.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
 
-    // Finish marker (gold F)
-    const fx = toSx(finishPoint.x);
-    const fy = toSy(finishPoint.y);
-    ctx.fillStyle = '#f59e0b';
-    ctx.beginPath();
-    ctx.arc(fx, fy, 8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#0f172a';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    ctx.fillStyle = '#0f172a';
-    ctx.fillText('F', fx, fy + 0.5);
+    // Start marker (green S) & Finish marker (gold F) when not strictly following
+    if (!followActive) {
+      const sx = toSx(startPoint.x);
+      const sy = toSy(startPoint.y);
+      ctx.fillStyle = '#059669';
+      ctx.beginPath();
+      ctx.arc(sx, sy, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ecfdf5';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 9px ui-sans-serif, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('S', sx, sy + 0.5);
+
+      const fx = toSx(finishPoint.x);
+      const fy = toSy(finishPoint.y);
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.arc(fx, fy, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.fillStyle = '#0f172a';
+      ctx.fillText('F', fx, fy + 0.5);
+    }
+
+    // Character tracking tether & violet P marker
+    if (characterPos) {
+      const px = toSx(characterPos.x);
+      const py = toSy(characterPos.y);
+      if (followActive) {
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = '#a78bfa';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(toSx(state.x), toSy(state.y));
+        ctx.lineTo(px, py);
+        ctx.stroke();
+        ctx.restore();
+      }
+      ctx.fillStyle = '#7c3aed';
+      ctx.beginPath();
+      ctx.arc(px, py, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#f5f3ff';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 9px ui-sans-serif, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('P', px, py + 0.5);
+    }
 
     // Robot pose arrow
     const rx = toSx(state.x);
@@ -233,7 +278,7 @@ export function LidarRadar({
     ctx.lineWidth = 1;
     ctx.stroke();
     ctx.restore();
-  }, [mode, scanTick, robotStateRef, occupancyGridRef, world, startPoint, finishPoint, dynamicObstacles, navPath, navGoal]);
+  }, [mode, scanTick, robotStateRef, occupancyGridRef, world, startPoint, finishPoint, dynamicObstacles, navPath, navGoal, characterPos, followActive]);
 
   const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!onSelectGoal || mode === 'scan') return;

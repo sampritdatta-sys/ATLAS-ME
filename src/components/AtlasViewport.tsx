@@ -7,15 +7,20 @@ import {
   LIDAR_SPEC,
   type Nav2Config,
 } from '../sim/constants.ts';
+import {
+  CHARACTER_RADIUS,
+  stepCharacter,
+  type CharacterState,
+} from '../sim/character.ts';
 import type { OccupancyGrid } from '../sim/occupancyGrid.ts';
 import type { PidConfig } from '../sim/pidController.ts';
 import {
+  computeFollowCommand,
   computeNavCommand,
   type Waypoint,
 } from '../sim/planner.ts';
 import {
   buildTelemetrySnapshot,
-  getMinFrontScanRange,
   stepSimulation,
   type RobotState,
   type TelemetrySnapshot,
@@ -29,6 +34,10 @@ export interface ViewportOptions {
   startPoint: Waypoint;
   finishPoint: Waypoint;
   runActive: boolean;
+  exploring: boolean;
+  followMode: boolean;
+  followDistance: number;
+  scanRateHz: number;
   dynamicObstacles: CylinderObstacle[];
   navPath: Waypoint[];
   navGoal: Waypoint | null;
@@ -44,14 +53,24 @@ export interface ViewportOptions {
   resetToken: number;
 }
 
+export interface FollowTelemetry {
+  distance: number;
+  status: 'following' | 'holding' | 'avoiding';
+  x: number;
+  y: number;
+}
+
 interface AtlasViewportProps {
   robotStateRef: React.MutableRefObject<RobotState>;
+  characterStateRef: React.MutableRefObject<CharacterState>;
   occupancyGridRef: React.MutableRefObject<OccupancyGrid>;
   options: ViewportOptions;
   onTelemetry: (snap: TelemetrySnapshot) => void;
   onScanUpdate: () => void;
   onGoalReached: (collidedDuringNav: boolean) => void;
   onNavBlocked: () => void;
+  onFloorClick?: (pt: Waypoint) => void;
+  onFollowTelemetry?: (info: FollowTelemetry) => void;
 }
 
 const MAX_TRAIL_POINTS = 700;
@@ -143,6 +162,167 @@ function createWallTexture(maxAnisotropy: number): THREE.CanvasTexture {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = maxAnisotropy;
   return tex;
+}
+
+function createCleanGroundTexture(
+  maxAnisotropy: number,
+  groundSize: number
+): THREE.CanvasTexture {
+  const size = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#eef2f6';
+  ctx.fillRect(0, 0, size, size);
+
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(0, 0, size, size);
+
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(size * 0.5, 0);
+  ctx.lineTo(size * 0.5, size);
+  ctx.moveTo(0, size * 0.5);
+  ctx.lineTo(size, size * 0.5);
+  ctx.stroke();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(groundSize, groundSize);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = maxAnisotropy;
+  return tex;
+}
+
+function createCleanWallTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(0, 0, size, size);
+  ctx.fillStyle = '#cbd5e1';
+  ctx.fillRect(0, size - 20, size, 20);
+  ctx.fillStyle = 'rgba(99, 102, 241, 0.25)';
+  ctx.fillRect(0, 0, size, 10);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.repeat.set(3, 1);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = maxAnisotropy;
+  return tex;
+}
+
+function buildCharacterMesh(): {
+  root: THREE.Group;
+  leftLeg: THREE.Group;
+  rightLeg: THREE.Group;
+  leftArm: THREE.Group;
+  rightArm: THREE.Group;
+} {
+  const root = new THREE.Group();
+  root.name = 'follow_character';
+
+  const skinMat = new THREE.MeshStandardMaterial({ color: 0xf1c27d, roughness: 0.6 });
+  const jacketMat = new THREE.MeshStandardMaterial({ color: 0x6366f1, roughness: 0.5 });
+  const pantsMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.72 });
+  const shoeMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.55 });
+  const hairMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.7 });
+  const packMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.65 });
+
+  // Ground tracking ring so character position is unmistakable
+  const ring = new THREE.Mesh(
+    new THREE.RingGeometry(0.24, 0.31, 32),
+    new THREE.MeshBasicMaterial({
+      color: 0x7c3aed,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.85,
+    })
+  );
+  ring.position.z = 0.012;
+  root.add(ring);
+
+  // Legs pivoted at hip z = 0.68
+  const makeLeg = (sideY: number) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(0, sideY, 0.68);
+    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.056, 0.58, 12), pantsMat);
+    leg.rotation.x = Math.PI / 2;
+    leg.position.z = -0.31;
+    leg.castShadow = true;
+    pivot.add(leg);
+    const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.095, 0.08), shoeMat);
+    shoe.position.set(0.035, 0, -0.63);
+    shoe.castShadow = true;
+    pivot.add(shoe);
+    return pivot;
+  };
+  const leftLeg = makeLeg(0.095);
+  const rightLeg = makeLeg(-0.095);
+  root.add(leftLeg, rightLeg);
+
+  // Torso jacket
+  const torso = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.34, 0.52), jacketMat);
+  torso.position.set(0, 0, 0.94);
+  torso.castShadow = true;
+  torso.receiveShadow = true;
+  root.add(torso);
+
+  // Small backpack on rear (-X) so facing direction is immediately obvious
+  const backpack = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.24, 0.34), packMat);
+  backpack.position.set(-0.15, 0, 0.96);
+  backpack.castShadow = true;
+  root.add(backpack);
+
+  // Arms pivoted at shoulder z = 1.15
+  const makeArm = (sideY: number) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(0, sideY, 1.15);
+    const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.042, 0.42, 10), jacketMat);
+    sleeve.rotation.x = Math.PI / 2;
+    sleeve.position.z = -0.22;
+    sleeve.castShadow = true;
+    pivot.add(sleeve);
+    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.045, 10, 10), skinMat);
+    hand.position.set(0, 0, -0.44);
+    pivot.add(hand);
+    return pivot;
+  };
+  const leftArm = makeArm(0.22);
+  const rightArm = makeArm(-0.22);
+  root.add(leftArm, rightArm);
+
+  // Head + cap visor pointing +X
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.06, 0.08, 10), skinMat);
+  neck.rotation.x = Math.PI / 2;
+  neck.position.set(0, 0, 1.24);
+  root.add(neck);
+
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.135, 18, 16), skinMat);
+  head.position.set(0, 0, 1.38);
+  head.castShadow = true;
+  root.add(head);
+
+  const cap = new THREE.Mesh(new THREE.SphereGeometry(0.142, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.55), hairMat);
+  cap.rotation.x = Math.PI / 2;
+  cap.position.set(0, 0, 1.39);
+  root.add(cap);
+
+  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.16, 0.02), hairMat);
+  visor.position.set(0.11, 0, 1.41);
+  root.add(visor);
+
+  return { root, leftLeg, rightLeg, leftArm, rightArm };
 }
 
 function buildAxesGroup(length: number, thickness: number): THREE.Group {
@@ -410,15 +590,22 @@ const _desiredCamPos = new THREE.Vector3();
 const _prevRobotPos = new THREE.Vector3();
 const _curRobotPos = new THREE.Vector3();
 const _deltaPos = new THREE.Vector3();
+const _raycaster = new THREE.Raycaster();
+const _pointerNdc = new THREE.Vector2();
+const _floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+const _hitPoint = new THREE.Vector3();
 
 export function AtlasViewport({
   robotStateRef,
+  characterStateRef,
   occupancyGridRef,
   options,
   onTelemetry,
   onScanUpdate,
   onGoalReached,
   onNavBlocked,
+  onFloorClick,
+  onFollowTelemetry,
 }: AtlasViewportProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const optionsRef = useRef(options);
@@ -429,12 +616,16 @@ export function AtlasViewport({
     onScanUpdate,
     onGoalReached,
     onNavBlocked,
+    onFloorClick,
+    onFollowTelemetry,
   });
   callbacksRef.current = {
     onTelemetry,
     onScanUpdate,
     onGoalReached,
     onNavBlocked,
+    onFloorClick,
+    onFollowTelemetry,
   };
 
   const lastResetRef = useRef(options.resetToken);
@@ -510,6 +701,7 @@ export function AtlasViewport({
 
     const maxAniso = renderer.capabilities.getMaxAnisotropy();
     const wallTex = createWallTexture(maxAniso);
+    const cleanWallTex = createCleanWallTexture(maxAniso);
 
     const worldGroup = new THREE.Group();
     rosWorld.add(worldGroup);
@@ -524,12 +716,18 @@ export function AtlasViewport({
     const rebuildWorldMesh = (world: WorldDefinition) => {
       disposeGroup(worldGroup);
 
-      const gTex = createGroundTexture(maxAniso, world.groundSize);
+      const isCleanRoom = world.id === 'follow_room';
+      scene.background = new THREE.Color(isCleanRoom ? 0xdbe4ee : 0x0f172a);
+      scene.fog = new THREE.Fog(isCleanRoom ? 0xdbe4ee : 0x0f172a, 15, 38);
+
+      const gTex = isCleanRoom
+        ? createCleanGroundTexture(maxAniso, world.groundSize)
+        : createGroundTexture(maxAniso, world.groundSize);
       const ground = new THREE.Mesh(
         new THREE.PlaneGeometry(world.groundSize, world.groundSize),
         new THREE.MeshStandardMaterial({
           map: gTex,
-          roughness: 0.9,
+          roughness: isCleanRoom ? 0.72 : 0.9,
           metalness: 0.02,
           polygonOffset: true,
           polygonOffsetFactor: 1,
@@ -543,9 +741,9 @@ export function AtlasViewport({
           new THREE.BoxGeometry(box.sx, box.sy, box.sz),
           box.kind === 'wall'
             ? new THREE.MeshStandardMaterial({
-                map: wallTex,
-                roughness: 0.82,
-                metalness: 0.05,
+                map: isCleanRoom ? cleanWallTex : wallTex,
+                roughness: isCleanRoom ? 0.65 : 0.82,
+                metalness: 0.04,
               })
             : new THREE.MeshStandardMaterial({
                 color: box.color ?? 0xd97706,
@@ -562,8 +760,8 @@ export function AtlasViewport({
           const cap = new THREE.Mesh(
             new THREE.BoxGeometry(box.sx, box.sy, 0.025),
             new THREE.MeshStandardMaterial({
-              color: 0x475569,
-              roughness: 0.7,
+              color: isCleanRoom ? 0x6366f1 : 0x475569,
+              roughness: isCleanRoom ? 0.45 : 0.7,
               metalness: 0.25,
             })
           );
@@ -635,6 +833,41 @@ export function AtlasViewport({
       ATLAS_URDF.wheelR
     );
     rosWorld.add(robot.root);
+
+    // Articulated 3D character for Follow Room & follow mode
+    const characterMesh = buildCharacterMesh();
+    characterMesh.root.visible = false;
+    rosWorld.add(characterMesh.root);
+
+    // Subtle tether line between ATLAS and the followed character
+    const followLinePositions = new Float32Array(2 * 3);
+    const followLineGeo = new THREE.BufferGeometry();
+    followLineGeo.setAttribute('position', new THREE.BufferAttribute(followLinePositions, 3));
+    const followLine = new THREE.Line(
+      followLineGeo,
+      new THREE.LineBasicMaterial({
+        color: 0x7c3aed,
+        transparent: true,
+        opacity: 0.72,
+      })
+    );
+    followLine.visible = false;
+    followLine.frustumCulled = false;
+    rosWorld.add(followLine);
+
+    // Floor click target marker for manual character walk
+    const charTargetMarker = new THREE.Mesh(
+      new THREE.RingGeometry(0.11, 0.17, 28),
+      new THREE.MeshBasicMaterial({
+        color: 0x7c3aed,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.85,
+      })
+    );
+    charTargetMarker.position.z = 0.014;
+    charTargetMarker.visible = false;
+    rosWorld.add(charTargetMarker);
 
     // Lidar 3D ray fan & hits
     const rayPositions = new Float32Array(LIDAR_SPEC.samples * 2 * 3);
@@ -870,6 +1103,29 @@ export function AtlasViewport({
     const resizeObserver = new ResizeObserver(onResize);
     resizeObserver.observe(container);
 
+    // Click on the 3D floor (ignoring orbit drags) to walk the character there
+    let downX = 0;
+    let downY = 0;
+    const onPointerDown = (e: PointerEvent) => {
+      downX = e.clientX;
+      downY = e.clientY;
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (Math.hypot(e.clientX - downX, e.clientY - downY) > 6) return;
+      const opts = optionsRef.current;
+      if (opts.world.id !== 'follow_room' && !opts.followMode) return;
+      const rect = renderer.domElement.getBoundingClientRect();
+      _pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      _pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      _raycaster.setFromCamera(_pointerNdc, camera);
+      if (_raycaster.ray.intersectPlane(_floorPlane, _hitPoint)) {
+        // Convert Three.js Y-up (x, 0, z) back to ROS Z-up (x, -z)
+        callbacksRef.current.onFloorClick?.({ x: _hitPoint.x, y: -_hitPoint.z });
+      }
+    };
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointerup', onPointerUp);
+
     function afterDraw(cb: () => void) {
       const gl = renderer.getContext() as WebGL2RenderingContext;
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -932,16 +1188,70 @@ export function AtlasViewport({
         else if (opts.cameraMode === 'orbit') userTransitionActive = false;
       }
 
-      // Nav2 autonomous goal follower
-      if (!opts.paused && opts.navGoal && opts.navPath.length > 0 && !opts.watchdogTest) {
-        const minFront = getMinFrontScanRange(state);
+      const char = characterStateRef.current;
+      const showCharacter = opts.world.id === 'follow_room' || opts.followMode;
+      characterMesh.root.visible = showCharacter;
+
+      if (!opts.paused && showCharacter) {
+        stepCharacter(char, dt, opts.world);
+      }
+
+      if (showCharacter) {
+        characterMesh.root.position.set(char.x, char.y, 0);
+        characterMesh.root.rotation.z = char.yaw;
+        const walkingSpeed = Math.hypot(char.vx, char.vy);
+        const swing = walkingSpeed > 0.02 ? Math.sin(char.walkPhase) * 0.48 : 0;
+        characterMesh.leftLeg.rotation.y = swing;
+        characterMesh.rightLeg.rotation.y = -swing;
+        characterMesh.leftArm.rotation.y = -swing * 0.78;
+        characterMesh.rightArm.rotation.y = swing * 0.78;
+
+        charTargetMarker.visible =
+          char.pattern === 'click' &&
+          Math.hypot(char.targetX - char.x, char.targetY - char.y) > 0.12;
+        if (charTargetMarker.visible) {
+          charTargetMarker.position.set(char.targetX, char.targetY, 0.014);
+        }
+      } else {
+        charTargetMarker.visible = false;
+      }
+
+      // Autonomous character following mode
+      let followInfo: FollowTelemetry | null = null;
+      if (!opts.paused && opts.followMode && showCharacter && !opts.watchdogTest) {
+        const cmd = computeFollowCommand(
+          state.x,
+          state.y,
+          state.yaw,
+          char.x,
+          char.y,
+          opts.followDistance,
+          opts.navConfig,
+          state.sectors
+        );
+        state.cmdVx = cmd.vx;
+        state.cmdWz = cmd.wz;
+        state.lastCmdSimTime = state.simTime;
+        followInfo = {
+          distance: cmd.distance,
+          status: cmd.status,
+          x: char.x,
+          y: char.y,
+        };
+      } else if (
+        !opts.paused &&
+        opts.navGoal &&
+        opts.navPath.length > 0 &&
+        !opts.watchdogTest
+      ) {
+        // Nav2 autonomous goal follower (uses 6-sector lidar clearances)
         const navCmd = computeNavCommand(
           state.x,
           state.y,
           state.yaw,
           opts.navPath,
           opts.navConfig,
-          minFront
+          state.sectors
         );
         if (navCmd.reached) {
           state.cmdVx = 0;
@@ -965,12 +1275,32 @@ export function AtlasViewport({
         }
       }
 
-      // Sync 3D Start Pad and Finish Gate positions
+      // Sync 3D Start Pad and Finish Gate positions (hide in clean Follow mode)
+      startPadGroup.visible = !showCharacter || opts.runActive;
+      finishGateGroup.visible = !showCharacter || opts.runActive;
       startPadGroup.position.set(opts.startPoint.x, opts.startPoint.y, 0);
       finishGateGroup.position.set(opts.finishPoint.x, opts.finishPoint.y, 0);
 
+      // Tether line connecting ATLAS to character while following
+      followLine.visible = showCharacter && opts.followMode;
+      if (followLine.visible) {
+        followLinePositions[0] = state.x;
+        followLinePositions[1] = state.y;
+        followLinePositions[2] = 0.08;
+        followLinePositions[3] = char.x;
+        followLinePositions[4] = char.y;
+        followLinePositions[5] = 0.55;
+        (followLineGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      }
+
       // Manual drive arrival check when a Start->Finish run is active without Nav2
-      if (!opts.paused && opts.runActive && !opts.navGoal) {
+      if (
+        !opts.paused &&
+        opts.runActive &&
+        !opts.exploring &&
+        !opts.followMode &&
+        !opts.navGoal
+      ) {
         const distFinish = Math.hypot(
           state.x - opts.finishPoint.x,
           state.y - opts.finishPoint.y
@@ -987,19 +1317,39 @@ export function AtlasViewport({
       _prevRobotPos.set(state.x, 0, -state.y);
 
       if (!opts.paused) {
+        const simObstacles: CylinderObstacle[] = showCharacter
+          ? [
+              ...opts.dynamicObstacles,
+              {
+                id: 'follow_character_collider',
+                x: char.x,
+                y: char.y,
+                z: 0.25,
+                radius: CHARACTER_RADIUS,
+                length: 1.5,
+                color: 0x7c3aed,
+                dynamic: true,
+              },
+            ]
+          : opts.dynamicObstacles;
+
         const { didScan } = stepSimulation(
           state,
           dt,
           opts.world,
-          opts.dynamicObstacles,
+          simObstacles,
           opts.pidConfig,
-          opts.watchdogTest
+          opts.watchdogTest,
+          opts.scanRateHz
         );
         if (state.colliding && (opts.navGoal || opts.runActive)) {
           collidedDuringNav = true;
         }
         if (didScan) {
           occupancyGridRef.current.integrateScan(state);
+          if (state.scanCount % 4 === 0 || opts.exploring) {
+            occupancyGridRef.current.detectFrontiers(state.x, state.y);
+          }
           syncLidarVisuals(state);
           callbacksRef.current.onScanUpdate();
         }
@@ -1019,6 +1369,10 @@ export function AtlasViewport({
       robot.baseAxes.visible = opts.showTfFrames;
       robot.lidarAxes.visible = opts.showTfFrames;
       trailLine.visible = opts.showOdomTrail;
+
+      if (followInfo && now - lastUiPush >= 90) {
+        callbacksRef.current.onFollowTelemetry?.(followInfo);
+      }
 
       // Sync Nav2 path + goal marker
       if (opts.navGoal) {
@@ -1092,17 +1446,22 @@ export function AtlasViewport({
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       resizeObserver.disconnect();
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointerup', onPointerUp);
       controls.removeEventListener('start', stopAutoTransition);
       controls.dispose();
       disposeGroup(worldGroup);
       disposeGroup(dynamicGroup);
       disposeGroup(startPadGroup);
       disposeGroup(finishGateGroup);
+      disposeGroup(characterMesh.root);
       startTex.dispose();
       finishTex.dispose();
       bannerTex.dispose();
       envTarget.dispose();
       wallTex.dispose();
+      cleanWallTex.dispose();
+      followLineGeo.dispose();
       rayGeo.dispose();
       hitGeo.dispose();
       trailGeo.dispose();
@@ -1112,7 +1471,7 @@ export function AtlasViewport({
         container.removeChild(renderer.domElement);
       }
     };
-  }, [robotStateRef, occupancyGridRef]);
+  }, [robotStateRef, characterStateRef, occupancyGridRef]);
 
   return (
     <div

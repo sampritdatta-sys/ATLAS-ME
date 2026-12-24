@@ -24,10 +24,12 @@ import {
   Square,
   Trash2,
   Trophy,
+  UserRound,
 } from 'lucide-react';
 import {
   AtlasViewport,
   type CameraMode,
+  type FollowTelemetry,
   type ViewportOptions,
 } from './components/AtlasViewport.tsx';
 import { LidarRadar, type RadarViewMode } from './components/LidarRadar.tsx';
@@ -43,9 +45,14 @@ import {
   TELEOP_DEFAULTS,
   type Nav2Config,
 } from './sim/constants.ts';
+import {
+  createInitialCharacterState,
+  type CharacterPattern,
+} from './sim/character.ts';
 import { OccupancyGrid } from './sim/occupancyGrid.ts';
 import { DEFAULT_PID_CONFIG, type PidConfig } from './sim/pidController.ts';
 import {
+  pickBestReachableFrontier,
   planGlobalPath,
   type NavBenchmarkEntry,
   type Waypoint,
@@ -74,6 +81,7 @@ export default function App() {
   const world = WORLDS[worldId];
 
   const robotStateRef = useRef(createInitialRobotState(world));
+  const characterStateRef = useRef(createInitialCharacterState(world));
   const occupancyGridRef = useRef(new OccupancyGrid(0.05, world.mapExtent));
 
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>(() =>
@@ -125,10 +133,24 @@ export default function App() {
   // Nav2 & dynamic obstacles state
   const [dynamicObstacles, setDynamicObstacles] = useState<CylinderObstacle[]>([]);
   const [navConfig, setNavConfig] = useState<Nav2Config>(DEFAULT_NAV2_CONFIG);
+  const [scanRateHz, setScanRateHz] = useState<number>(20);
+  const [exploring, setExploring] = useState(false);
+  const exploringRef = useRef(false);
+  exploringRef.current = exploring;
+  const [followMode, setFollowMode] = useState(false);
+  const [followDistance, setFollowDistance] = useState<number>(0.95);
+  const [charPattern, setCharPattern] = useState<CharacterPattern>('patrol');
+  const [charSpeed, setCharSpeed] = useState<number>(0.22);
+  const [followInfo, setFollowInfo] = useState<FollowTelemetry>({
+    distance: 1.5,
+    status: 'following',
+    x: 0.2,
+    y: -0.4,
+  });
   const [navGoal, setNavGoal] = useState<Waypoint | null>(null);
   const [navPath, setNavPath] = useState<Waypoint[]>([]);
   const [navMessage, setNavMessage] = useState<string>(
-    'Click Start Auto Run or click the map to set Finish'
+    'Click Start Auto Run, Explore Field, Follow, or click the map'
   );
   const [benchmarks, setBenchmarks] = useState<NavBenchmarkEntry[]>([]);
   const navStartTimeRef = useRef<number>(0);
@@ -169,6 +191,8 @@ export default function App() {
   );
 
   const cancelNav = useCallback(() => {
+    setExploring(false);
+    setFollowMode(false);
     setNavGoal(null);
     setNavPath([]);
   }, []);
@@ -228,6 +252,7 @@ export default function App() {
     clearPulseTimer();
     activeHoldRef.current.clear();
     cancelNav();
+    setRunActive(false);
     setCmdVel(0, 0, null);
   }, [cancelNav, clearPulseTimer, setCmdVel]);
 
@@ -246,12 +271,18 @@ export default function App() {
       finishPoint.y - startPoint.y,
       finishPoint.x - startPoint.x
     );
+    characterStateRef.current = createInitialCharacterState(world);
+    characterStateRef.current.speed = charSpeed;
     occupancyGridRef.current.resize(world.mapExtent, 0.05);
     occupancyGridRef.current.integrateScan(robotStateRef.current);
     setActiveCommand(null);
-    setNavMessage('Ready at Start pad');
+    setNavMessage(
+      world.id === 'follow_room'
+        ? 'Ready in clean Follow Room — click Follow to track character'
+        : 'Ready at Start pad'
+    );
     setResetToken((t) => t + 1);
-  }, [cancelNav, clearPulseTimer, world, startPoint, finishPoint]);
+  }, [cancelNav, clearPulseTimer, world, startPoint, finishPoint, charSpeed]);
 
   const handleSwitchWorld = useCallback(
     (nextId: WorldId) => {
@@ -268,13 +299,85 @@ export default function App() {
       setStartPoint({ x: nextWorld.defaultStart.x, y: nextWorld.defaultStart.y });
       setFinishPoint({ x: nextWorld.defaultFinish.x, y: nextWorld.defaultFinish.y });
       resetRobotState(robotStateRef.current, nextWorld);
+      characterStateRef.current = createInitialCharacterState(nextWorld);
+      characterStateRef.current.speed = charSpeed;
+      setCharPattern(characterStateRef.current.pattern);
       occupancyGridRef.current.resize(nextWorld.mapExtent, 0.05);
       occupancyGridRef.current.integrateScan(robotStateRef.current);
-      setNavMessage(`Loaded ${nextWorld.name} — ready for Start → Finish run`);
+      setNavMessage(
+        nextId === 'follow_room'
+          ? 'Clean Follow Room ready — click Follow or click the floor to move the character'
+          : `Loaded ${nextWorld.name} — ready for Start → Finish run`
+      );
       setResetToken((t) => t + 1);
     },
-    [cancelNav, clearPulseTimer]
+    [cancelNav, clearPulseTimer, charSpeed]
   );
+
+  const startFollowMode = useCallback(() => {
+    const cleanWorld = WORLDS.follow_room;
+    clearPulseTimer();
+    activeHoldRef.current.clear();
+    setWatchdogTest(false);
+    setPaused(false);
+    setExploring(false);
+    setRunActive(false);
+    setRunResult(null);
+    setNavGoal(null);
+    setNavPath([]);
+
+    if (worldId !== 'follow_room') {
+      setDynamicObstacles([]);
+      setBenchmarks([]);
+      setWorldId('follow_room');
+      setStartPoint({ x: cleanWorld.defaultStart.x, y: cleanWorld.defaultStart.y });
+      setFinishPoint({ x: cleanWorld.defaultFinish.x, y: cleanWorld.defaultFinish.y });
+      resetRobotState(robotStateRef.current, cleanWorld);
+      occupancyGridRef.current.resize(cleanWorld.mapExtent, 0.05);
+      occupancyGridRef.current.integrateScan(robotStateRef.current);
+      setResetToken((t) => t + 1);
+    }
+
+    const nextChar = createInitialCharacterState(cleanWorld);
+    nextChar.speed = charSpeed;
+    nextChar.pattern = charPattern === 'idle' ? 'patrol' : charPattern;
+    characterStateRef.current = nextChar;
+    setCharPattern(nextChar.pattern);
+    setFollowMode(true);
+    setFollowInfo({
+      distance: Math.hypot(
+        nextChar.x - robotStateRef.current.x,
+        nextChar.y - robotStateRef.current.y
+      ),
+      status: 'following',
+      x: nextChar.x,
+      y: nextChar.y,
+    });
+    setNavMessage('Following character in clean Follow Room — click floor to steer them');
+  }, [clearPulseTimer, worldId, charSpeed, charPattern]);
+
+  const handleSetCharPattern = useCallback((pattern: CharacterPattern) => {
+    characterStateRef.current.pattern = pattern;
+    setCharPattern(pattern);
+    if (pattern === 'click') {
+      setNavMessage('Click anywhere on the Follow Room floor to walk the character there');
+    }
+  }, []);
+
+  const handleSetCharSpeed = useCallback((speed: number) => {
+    characterStateRef.current.speed = speed;
+    setCharSpeed(speed);
+  }, []);
+
+  const handleFloorClick = useCallback((pt: Waypoint) => {
+    characterStateRef.current.pattern = 'click';
+    characterStateRef.current.targetX = pt.x;
+    characterStateRef.current.targetY = pt.y;
+    setCharPattern('click');
+    setNavMessage(
+      `Walking character to (${pt.x.toFixed(1)}, ${pt.y.toFixed(1)})`
+    );
+  }, []);
 
   const startCourseRun = useCallback(
     (autonomous: boolean) => {
@@ -282,6 +385,8 @@ export default function App() {
       activeHoldRef.current.clear();
       setWatchdogTest(false);
       setPaused(false);
+      setExploring(false);
+      setFollowMode(false);
       setRunResult(null);
 
       // Move robot cleanly to Start pad facing Finish
@@ -338,8 +443,55 @@ export default function App() {
     [clearPulseTimer, startPoint, finishPoint, world, dynamicObstacles, navConfig.inflationRadius]
   );
 
+  const startExploreField = useCallback(() => {
+    clearPulseTimer();
+    activeHoldRef.current.clear();
+    setWatchdogTest(false);
+    setPaused(false);
+    setRunResult(null);
+    setRadarMode('slam');
+
+    const st = robotStateRef.current;
+    occupancyGridRef.current.integrateScan(st);
+    const frontiers = occupancyGridRef.current.detectFrontiers(st.x, st.y);
+    const next = pickBestReachableFrontier(
+      st.x,
+      st.y,
+      frontiers,
+      world,
+      dynamicObstacles,
+      navConfig.inflationRadius
+    );
+
+    if (!next) {
+      const pct = (occupancyGridRef.current.exploredRatio() * 100).toFixed(0);
+      setExploring(false);
+      setRunActive(false);
+      setNavGoal(null);
+      setNavPath([]);
+      setNavMessage(`Field already mapped (${pct}% explored)`);
+      return;
+    }
+
+    runStartTimeRef.current = st.simTime;
+    runStartDistRef.current = st.totalDistance;
+    navStartTimeRef.current = st.simTime;
+    setExploring(true);
+    setRunActive(true);
+    setNavGoal(next.target);
+    setNavPath(next.path);
+    setNavMessage(
+      `Exploring field — ${frontiers.length} frontier${frontiers.length === 1 ? '' : 's'} remaining`
+    );
+    setScanTick((t) => t + 1);
+  }, [clearPulseTimer, world, dynamicObstacles, navConfig.inflationRadius]);
+
   const handleMapClick = useCallback(
     (pt: Waypoint) => {
+      if (followMode) {
+        handleFloorClick(pt);
+        return;
+      }
       if (mapClickMode === 'start') {
         setStartPoint(pt);
         setRunResult(null);
@@ -354,6 +506,7 @@ export default function App() {
         }
         setNavMessage(`Start pad moved to (${pt.x.toFixed(1)}, ${pt.y.toFixed(1)})`);
       } else {
+        setExploring(false);
         setFinishPoint(pt);
         setRunResult(null);
         const st = robotStateRef.current;
@@ -380,11 +533,12 @@ export default function App() {
         setNavMessage(`Finish set to (${pt.x.toFixed(1)}, ${pt.y.toFixed(1)}) — driving!`);
       }
     },
-    [mapClickMode, runActive, finishPoint, world, dynamicObstacles, navConfig.inflationRadius]
+    [followMode, handleFloorClick, mapClickMode, runActive, finishPoint, world, dynamicObstacles, navConfig.inflationRadius]
   );
 
   const sendNavGoal = useCallback(
     (goal: Waypoint) => {
+      setExploring(false);
       setFinishPoint(goal);
       setRunResult(null);
       const st = robotStateRef.current;
@@ -415,8 +569,42 @@ export default function App() {
 
   const handleGoalReached = useCallback(
     (collidedDuringNav: boolean) => {
-      const target = navGoal ?? finishPoint;
       const st = robotStateRef.current;
+
+      if (exploringRef.current) {
+        occupancyGridRef.current.integrateScan(st);
+        const frontiers = occupancyGridRef.current.detectFrontiers(st.x, st.y);
+        const next = pickBestReachableFrontier(
+          st.x,
+          st.y,
+          frontiers,
+          world,
+          dynamicObstacles,
+          navConfig.inflationRadius
+        );
+        const pct = (occupancyGridRef.current.exploredRatio() * 100).toFixed(0);
+        if (next) {
+          setNavGoal(next.target);
+          setNavPath(next.path);
+          setNavMessage(
+            `Scanning field (${pct}% mapped) — ${frontiers.length} frontier${frontiers.length === 1 ? '' : 's'} left`
+          );
+          setScanTick((t) => t + 1);
+          return;
+        }
+        const duration = Math.max(0.1, st.simTime - runStartTimeRef.current);
+        const distanceM = Math.max(0, st.totalDistance - runStartDistRef.current);
+        setExploring(false);
+        setRunActive(false);
+        setNavGoal(null);
+        setNavPath([]);
+        setRunResult({ timeSec: duration, distanceM, collided: collidedDuringNav });
+        setNavMessage(`Field scan complete — ${pct}% mapped in ${duration.toFixed(1)}s`);
+        setScanTick((t) => t + 1);
+        return;
+      }
+
+      const target = navGoal ?? finishPoint;
       const duration = Math.max(
         0.1,
         st.simTime - (runActive ? runStartTimeRef.current : navStartTimeRef.current)
@@ -457,7 +645,7 @@ export default function App() {
       setNavGoal(null);
       setNavPath([]);
     },
-    [navGoal, finishPoint, runActive, worldId]
+    [navGoal, finishPoint, runActive, worldId, world, dynamicObstacles, navConfig.inflationRadius]
   );
 
   const handleNavBlocked = useCallback(() => {
@@ -475,9 +663,35 @@ export default function App() {
     if (replanned) {
       setNavPath(replanned);
       setNavMessage('Obstacle detected — replanned global path');
-    } else {
-      setNavMessage('Path blocked — waiting or clear obstacle');
+      return;
     }
+
+    if (exploringRef.current) {
+      const frontiers = occupancyGridRef.current.detectFrontiers(st.x, st.y);
+      const alt = pickBestReachableFrontier(
+        st.x,
+        st.y,
+        frontiers,
+        world,
+        dynamicObstacles,
+        navConfig.inflationRadius
+      );
+      if (alt) {
+        setNavGoal(alt.target);
+        setNavPath(alt.path);
+        setNavMessage('Frontier blocked — switching to next reachable area');
+        return;
+      }
+      const pct = (occupancyGridRef.current.exploredRatio() * 100).toFixed(0);
+      setExploring(false);
+      setRunActive(false);
+      setNavGoal(null);
+      setNavPath([]);
+      setNavMessage(`Field scan stopped — ${pct}% mapped`);
+      return;
+    }
+
+    setNavMessage('Path blocked — waiting or clear obstacle');
   }, [navGoal, world, dynamicObstacles, navConfig.inflationRadius]);
 
   const handleDropObstacleAhead = useCallback(() => {
@@ -640,6 +854,10 @@ export default function App() {
     startPoint,
     finishPoint,
     runActive,
+    exploring,
+    followMode,
+    followDistance,
+    scanRateHz,
     dynamicObstacles,
     navPath,
     navGoal,
@@ -676,12 +894,15 @@ export default function App() {
     <div className="relative w-full h-full overflow-hidden bg-slate-950">
       <AtlasViewport
         robotStateRef={robotStateRef}
+        characterStateRef={characterStateRef}
         occupancyGridRef={occupancyGridRef}
         options={viewportOptions}
         onTelemetry={setTelemetry}
         onScanUpdate={onScanUpdate}
         onGoalReached={handleGoalReached}
         onNavBlocked={handleNavBlocked}
+        onFloorClick={handleFloorClick}
+        onFollowTelemetry={setFollowInfo}
       />
 
       {/* Top-Left Title + World Selector */}
@@ -721,66 +942,184 @@ export default function App() {
         </div>
       </div>
 
-      {/* Top-Right Start -> Finish Mission Bar */}
-      <div className="pointer-events-auto fixed top-4 right-4 z-20 flex flex-col gap-2 rounded-xl border border-slate-700/80 bg-slate-900/92 px-3.5 py-2.5 shadow-lg min-w-[235px]">
+      {/* Top-Right Start -> Finish / Follow Character Mission Bar */}
+      <div className="pointer-events-auto fixed top-4 right-4 z-20 flex flex-col gap-2 rounded-xl border border-slate-700/80 bg-slate-900/92 px-3.5 py-2.5 shadow-lg min-w-[275px]">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
-            <Flag className="h-3.5 w-3.5 text-amber-400" />
-            <span>Start → Finish</span>
-          </div>
-          {bestTimes[worldId] !== undefined && (
-            <span className="flex items-center gap-1 text-[10px] font-mono-num text-amber-300">
-              <Trophy className="h-3 w-3" />
-              {bestTimes[worldId]!.toFixed(1)}s
+            {followMode ? (
+              <UserRound className="h-3.5 w-3.5 text-violet-400" />
+            ) : exploring ? (
+              <Radar className="h-3.5 w-3.5 text-cyan-400" />
+            ) : (
+              <Flag className="h-3.5 w-3.5 text-amber-400" />
+            )}
+            <span>
+              {followMode
+                ? 'Follow Character'
+                : exploring
+                  ? 'Field Exploration'
+                  : 'Start → Finish'}
             </span>
+          </div>
+          {followMode ? (
+            <span className="text-[10px] font-mono-num text-violet-300 capitalize">
+              {followInfo.status} · {followInfo.distance.toFixed(2)}m
+            </span>
+          ) : exploring ? (
+            <span className="text-[10px] font-mono-num text-cyan-300">
+              {(occupancyGridRef.current.exploredRatio() * 100).toFixed(0)}% mapped
+            </span>
+          ) : (
+            bestTimes[worldId] !== undefined && (
+              <span className="flex items-center gap-1 text-[10px] font-mono-num text-amber-300">
+                <Trophy className="h-3 w-3" />
+                {bestTimes[worldId]!.toFixed(1)}s
+              </span>
+            )
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
-          {!runActive ? (
-            <>
+        {followMode ? (
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center gap-1">
+              {(
+                [
+                  { id: 'patrol', label: 'Patrol' },
+                  { id: 'figure8', label: 'Fig-8' },
+                  { id: 'circle', label: 'Circle' },
+                  { id: 'click', label: 'Click' },
+                  { id: 'idle', label: 'Hold' },
+                ] as const
+              ).map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => handleSetCharPattern(p.id)}
+                  className={`flex-1 rounded py-1 text-[10px] font-medium cursor-pointer ${
+                    charPattern === p.id
+                      ? 'bg-violet-600 text-white'
+                      : 'border border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 text-[10px] text-slate-300">
+              <label className="flex flex-col gap-0.5">
+                <div className="flex justify-between">
+                  <span>Follow Dist</span>
+                  <span className="font-mono-num text-violet-300">
+                    {followDistance.toFixed(2)}m
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.6}
+                  max={1.8}
+                  step={0.05}
+                  value={followDistance}
+                  onChange={(e) => setFollowDistance(parseFloat(e.target.value))}
+                  className="accent-violet-500 cursor-pointer"
+                />
+              </label>
+              <label className="flex flex-col gap-0.5">
+                <div className="flex justify-between">
+                  <span>Walk Speed</span>
+                  <span className="font-mono-num text-violet-300">
+                    {charSpeed.toFixed(2)} m/s
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.1}
+                  max={0.32}
+                  step={0.02}
+                  value={charSpeed}
+                  onChange={(e) => handleSetCharSpeed(parseFloat(e.target.value))}
+                  className="accent-violet-500 cursor-pointer"
+                />
+              </label>
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] text-slate-400">
+                Click floor to move character
+              </span>
               <button
                 type="button"
-                onClick={() => startCourseRun(true)}
-                className="flex-1 flex items-center justify-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 cursor-pointer"
-              >
-                <Play className="h-3 w-3 fill-current" />
-                Start Auto Run
-              </button>
-              <button
-                type="button"
-                onClick={() => startCourseRun(false)}
-                className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 cursor-pointer"
-              >
-                Manual
-              </button>
-            </>
-          ) : (
-            <>
-              <div className="flex-1 flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-950/90 px-2.5 py-1 text-[11px] font-mono-num text-emerald-300">
-                <span>
-                  {Math.max(0, telemetry.simTime - runStartTimeRef.current).toFixed(1)}s
-                </span>
-                <span className="text-slate-500">·</span>
-                <span className="text-sky-300">
-                  {Math.max(0, telemetry.totalDistance - runStartDistRef.current).toFixed(2)}m
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setRunActive(false);
-                  handleStop();
-                }}
+                onClick={handleStop}
                 className="rounded-lg border border-rose-700 bg-rose-950/80 px-2.5 py-1 text-xs font-medium text-rose-300 hover:bg-rose-900 cursor-pointer"
               >
                 Stop
               </button>
-            </>
-          )}
-        </div>
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center gap-1.5">
+            {!runActive ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => startCourseRun(true)}
+                  className="flex items-center justify-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 cursor-pointer"
+                >
+                  <Play className="h-3 w-3 fill-current" />
+                  Auto
+                </button>
+                <button
+                  type="button"
+                  onClick={startExploreField}
+                  className="flex items-center justify-center gap-1 rounded-lg bg-cyan-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-cyan-600 cursor-pointer"
+                >
+                  <Radar className="h-3 w-3" />
+                  Explore
+                </button>
+                <button
+                  type="button"
+                  onClick={startFollowMode}
+                  className="flex items-center justify-center gap-1 rounded-lg bg-violet-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-violet-500 cursor-pointer"
+                >
+                  <UserRound className="h-3 w-3" />
+                  Follow
+                </button>
+                <button
+                  type="button"
+                  onClick={() => startCourseRun(false)}
+                  className="rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 cursor-pointer"
+                >
+                  Manual
+                </button>
+              </>
+            ) : (
+              <>
+                <div className="flex-1 flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-950/90 px-2.5 py-1 text-[11px] font-mono-num text-emerald-300">
+                  <span>
+                    {Math.max(0, telemetry.simTime - runStartTimeRef.current).toFixed(1)}s
+                  </span>
+                  <span className="text-slate-500">·</span>
+                  <span className="text-sky-300">
+                    {Math.max(0, telemetry.totalDistance - runStartDistRef.current).toFixed(2)}m
+                  </span>
+                  <span className="text-slate-500">·</span>
+                  <span className="text-cyan-300">
+                    {(occupancyGridRef.current.exploredRatio() * 100).toFixed(0)}%
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleStop}
+                  className="rounded-lg border border-rose-700 bg-rose-950/80 px-2.5 py-1 text-xs font-medium text-rose-300 hover:bg-rose-900 cursor-pointer"
+                >
+                  Stop
+                </button>
+              </>
+            )}
+          </div>
+        )}
 
-        {runResult && !runActive && (
+        {runResult && !runActive && !followMode && (
           <div
             className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] font-mono-num ${
               runResult.collided
@@ -1064,6 +1403,15 @@ export default function App() {
                       navGoal={navGoal}
                       mode={radarMode}
                       scanTick={scanTick}
+                      characterPos={
+                        worldId === 'follow_room' || followMode
+                          ? {
+                              x: characterStateRef.current.x,
+                              y: characterStateRef.current.y,
+                            }
+                          : null
+                      }
+                      followActive={followMode}
                       onSelectGoal={handleMapClick}
                     />
                     <div className="flex gap-1">
@@ -1183,10 +1531,10 @@ export default function App() {
                       </button>
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-0.5 text-[11px]">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-0.5 text-[11px]">
                       <label className="flex flex-col gap-0.5 text-slate-300">
                         <div className="flex justify-between">
-                          <span>Nav2 Max Speed</span>
+                          <span>Nav2 Speed</span>
                           <span className="font-mono-num text-sky-300">
                             {navConfig.maxLinearSpeed.toFixed(2)} m/s
                           </span>
@@ -1208,7 +1556,7 @@ export default function App() {
                       </label>
                       <label className="flex flex-col gap-0.5 text-slate-300">
                         <div className="flex justify-between">
-                          <span>Inflation Radius</span>
+                          <span>Inflation</span>
                           <span className="font-mono-num text-sky-300">
                             {navConfig.inflationRadius.toFixed(2)} m
                           </span>
@@ -1228,9 +1576,52 @@ export default function App() {
                           className="accent-blue-500 cursor-pointer"
                         />
                       </label>
-                      <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1.5 font-mono-num text-slate-300">
-                        <div className="text-[10px] text-slate-500">Map Explored</div>
-                        {(occupancyGridRef.current.exploredRatio() * 100).toFixed(0)}% · 5 cm cells
+                      <div className="flex flex-col gap-1">
+                        <span className="text-[10px] text-slate-400">Scan Rate</span>
+                        <div className="flex gap-1">
+                          {([10, 20, 30] as const).map((hz) => (
+                            <button
+                              key={hz}
+                              type="button"
+                              onClick={() => setScanRateHz(hz)}
+                              className={`flex-1 rounded py-1 text-[10px] font-mono-num font-medium cursor-pointer ${
+                                scanRateHz === hz
+                                  ? 'bg-cyan-600 text-white'
+                                  : 'border border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
+                              }`}
+                            >
+                              {hz}Hz
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1 font-mono-num text-slate-300">
+                        <div className="text-[10px] text-slate-500">Coverage · Latency</div>
+                        <div className="flex items-center justify-between gap-1 text-[11px]">
+                          <span className="text-cyan-300">
+                            {(occupancyGridRef.current.exploredRatio() * 100).toFixed(0)}%
+                          </span>
+                          <span className="text-slate-500">·</span>
+                          <span className="text-amber-300">
+                            {occupancyGridRef.current.frontiers.length}F
+                          </span>
+                          <span className="text-slate-500">·</span>
+                          <span className="text-emerald-300">
+                            {telemetry.lastScanMs.toFixed(2)}ms
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1 text-[10px] font-mono-num text-slate-400">
+                      <span>Sectors (m):</span>
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <span>FL <strong className="text-slate-200">{Number.isFinite(telemetry.sectors.frontLeft) ? telemetry.sectors.frontLeft.toFixed(2) : '∞'}</strong></span>
+                        <span>F <strong className={telemetry.sectors.front < 0.45 ? 'text-rose-400' : 'text-emerald-300'}>{Number.isFinite(telemetry.sectors.front) ? telemetry.sectors.front.toFixed(2) : '∞'}</strong></span>
+                        <span>FR <strong className="text-slate-200">{Number.isFinite(telemetry.sectors.frontRight) ? telemetry.sectors.frontRight.toFixed(2) : '∞'}</strong></span>
+                        <span>L <strong className="text-slate-200">{Number.isFinite(telemetry.sectors.left) ? telemetry.sectors.left.toFixed(2) : '∞'}</strong></span>
+                        <span>R <strong className="text-slate-200">{Number.isFinite(telemetry.sectors.right) ? telemetry.sectors.right.toFixed(2) : '∞'}</strong></span>
+                        <span>Rear <strong className="text-slate-200">{Number.isFinite(telemetry.sectors.rear) ? telemetry.sectors.rear.toFixed(2) : '∞'}</strong></span>
                       </div>
                     </div>
                   </div>

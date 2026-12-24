@@ -1,4 +1,6 @@
 import type { Nav2Config } from './constants.ts';
+import type { FrontierTarget } from './occupancyGrid.ts';
+import type { SectorClearance } from './simulation.ts';
 import type { CylinderObstacle, WorldDefinition } from './worlds.ts';
 
 export interface Waypoint {
@@ -16,41 +18,38 @@ export interface NavBenchmarkEntry {
 
 const PLAN_RES = 0.12;
 
-function isPointBlocked(
+function minObstacleClearance(
   px: number,
   py: number,
-  inflation: number,
   world: WorldDefinition,
   dynamicObstacles: CylinderObstacle[]
-): boolean {
+): number {
+  let minDist = Infinity;
+
   for (let i = 0; i < world.boxes.length; i++) {
     const b = world.boxes[i];
-    const hx = b.sx * 0.5 + inflation;
-    const hy = b.sy * 0.5 + inflation;
-    if (Math.abs(px - b.x) <= hx && Math.abs(py - b.y) <= hy) {
-      return true;
-    }
+    const dx = Math.max(0, Math.abs(px - b.x) - b.sx * 0.5);
+    const dy = Math.max(0, Math.abs(py - b.y) - b.sy * 0.5);
+    const d = Math.hypot(dx, dy);
+    if (d < minDist) minDist = d;
   }
   for (let i = 0; i < world.cylinders.length; i++) {
     const c = world.cylinders[i];
-    const r = c.radius + inflation;
-    if ((px - c.x) ** 2 + (py - c.y) ** 2 <= r * r) {
-      return true;
-    }
+    const d = Math.hypot(px - c.x, py - c.y) - c.radius;
+    if (d < minDist) minDist = d;
   }
   for (let i = 0; i < dynamicObstacles.length; i++) {
-    const d = dynamicObstacles[i];
-    const r = d.radius + inflation;
-    if ((px - d.x) ** 2 + (py - d.y) ** 2 <= r * r) {
-      return true;
-    }
+    const dyn = dynamicObstacles[i];
+    const d = Math.hypot(px - dyn.x, py - dyn.y) - dyn.radius;
+    if (d < minDist) minDist = d;
   }
-  return false;
+  return minDist;
 }
 
 /**
- * A* global planner on an inflated costmap built from world geometry + dynamic obstacles.
- * Mirrors Nav2 NavfnPlanner + inflation_layer behavior.
+ * Clearance-weighted A* global planner on an inflated costmap.
+ * Adds a smooth penalty near walls/obstacles so ATLAS naturally picks
+ * wider, safer, faster corridors across the entire field.
  */
 export function planGlobalPath(
   startX: number,
@@ -79,16 +78,25 @@ export function planGlobalPath(
 
   const total = cols * rows;
   const blocked = new Uint8Array(total);
+  const penalty = new Float32Array(total);
+  const softMargin = inflation + 0.35;
+
   for (let y = 0; y < rows; y++) {
     for (let x = 0; x < cols; x++) {
       const wp = toWorld(x, y);
-      if (isPointBlocked(wp.x, wp.y, inflation, world, dynamicObstacles)) {
-        blocked[y * cols + x] = 1;
+      const clearance = minObstacleClearance(wp.x, wp.y, world, dynamicObstacles);
+      const idx = y * cols + x;
+      if (clearance <= inflation) {
+        blocked[idx] = 1;
+      } else if (clearance < softMargin) {
+        // Smooth quadratic cost bias favoring corridor centers
+        const ratio = (softMargin - clearance) / (softMargin - inflation);
+        penalty[idx] = ratio * ratio * 2.4;
       }
     }
   }
 
-  // Ensure start cell is escapable if robot sits close to inflation margin
+  // Keep start escapable even when tight against inflation radius
   blocked[sy * cols + sx] = 0;
 
   if (blocked[gy * cols + gx]) {
@@ -126,7 +134,6 @@ export function planGlobalPath(
   let found = false;
   let guard = 0;
   while (open.length > 0 && guard++ < total * 2) {
-    // Pick lowest fScore node
     let bestPos = 0;
     let bestIdx = open[0];
     let bestF = fScore[bestIdx];
@@ -159,12 +166,11 @@ export function planGlobalPath(
       if (nx < 0 || nx >= cols || ny < 0 || ny >= rows) continue;
       const nIdx = ny * cols + nx;
       if (closed[nIdx] || blocked[nIdx]) continue;
-      // Avoid diagonal corner cutting
       if (dx !== 0 && dy !== 0) {
         if (blocked[cy * cols + nx] || blocked[ny * cols + cx]) continue;
       }
 
-      const tentative = gScore[bestIdx] + cost;
+      const tentative = gScore[bestIdx] + cost + penalty[nIdx];
       if (tentative < gScore[nIdx]) {
         cameFrom[nIdx] = bestIdx;
         gScore[nIdx] = tentative;
@@ -192,7 +198,6 @@ export function planGlobalPath(
     raw[raw.length - 1] = { x: goalX, y: goalY };
   }
 
-  // Downsample path slightly for smoother tracking
   const smoothed: Waypoint[] = [];
   for (let i = 0; i < raw.length; i++) {
     if (i === 0 || i === raw.length - 1 || i % 2 === 0) {
@@ -202,13 +207,47 @@ export function planGlobalPath(
   return smoothed;
 }
 
+/**
+ * Selects the highest-scoring frontier cluster that has a valid collision-free path.
+ */
+export function pickBestReachableFrontier(
+  robotX: number,
+  robotY: number,
+  frontiers: FrontierTarget[],
+  world: WorldDefinition,
+  dynamicObstacles: CylinderObstacle[],
+  inflation: number
+): { target: Waypoint; path: Waypoint[] } | null {
+  const maxTry = Math.min(frontiers.length, 10);
+  for (let i = 0; i < maxTry; i++) {
+    const f = frontiers[i];
+    if (Math.hypot(f.x - robotX, f.y - robotY) < 0.35) continue;
+    const path = planGlobalPath(
+      robotX,
+      robotY,
+      f.x,
+      f.y,
+      world,
+      dynamicObstacles,
+      inflation
+    );
+    if (path && path.length > 0) {
+      return { target: { x: f.x, y: f.y }, path };
+    }
+  }
+  return null;
+}
+
+/**
+ * Pure-pursuit lookahead controller enhanced with 6-sector lidar avoidance.
+ */
 export function computeNavCommand(
   robotX: number,
   robotY: number,
   robotYaw: number,
   path: Waypoint[],
   cfg: Nav2Config,
-  minFrontScanRange: number
+  sectors: SectorClearance
 ): { vx: number; wz: number; reached: boolean; blockedFront: boolean } {
   if (path.length === 0) {
     return { vx: 0, wz: 0, reached: true, blockedFront: false };
@@ -248,25 +287,128 @@ export function computeNavCommand(
   while (errYaw > Math.PI) errYaw -= Math.PI * 2;
   while (errYaw < -Math.PI) errYaw += Math.PI * 2;
 
-  const blockedFront = minFrontScanRange < cfg.footprintRadius + 0.08;
+  const stopDist = cfg.footprintRadius + 0.08;
+  const slowDist = cfg.footprintRadius + 0.32;
+  const blockedFront = sectors.front < stopDist;
+
+  // Bias steering away from close front-left / front-right obstacles
+  const leftClear = sectors.frontLeft * 0.7 + sectors.left * 0.3;
+  const rightClear = sectors.frontRight * 0.7 + sectors.right * 0.3;
+  let avoidBias = 0;
+  if (sectors.frontLeft < slowDist && sectors.frontRight >= slowDist) {
+    avoidBias = -0.35 * (1 - sectors.frontLeft / slowDist);
+  } else if (sectors.frontRight < slowDist && sectors.frontLeft >= slowDist) {
+    avoidBias = 0.35 * (1 - sectors.frontRight / slowDist);
+  }
+
   const wz = Math.max(
     -cfg.maxAngularSpeed,
-    Math.min(cfg.maxAngularSpeed, errYaw * 1.9)
+    Math.min(cfg.maxAngularSpeed, errYaw * 2.1 + avoidBias)
   );
 
-  // Rotate in place if facing sharply away from target
-  if (Math.abs(errYaw) > 0.72) {
-    return { vx: 0, wz, reached: false, blockedFront };
+  // Rotate cleanly toward wider side if obstacle blocks the nose
+  if (blockedFront) {
+    const turnDir = leftClear >= rightClear ? 1 : -1;
+    return {
+      vx: 0,
+      wz: turnDir * Math.max(0.55, cfg.maxAngularSpeed * 0.75),
+      reached: false,
+      blockedFront: true,
+    };
   }
 
-  let speedScale = Math.max(0.25, 1 - Math.abs(errYaw) / 0.85);
-  if (distGoal < 0.45) {
-    speedScale *= Math.max(0.3, distGoal / 0.45);
+  // Rotate in place for sharp turns
+  if (Math.abs(errYaw) > 0.72) {
+    return { vx: 0, wz, reached: false, blockedFront: false };
   }
-  if (blockedFront) {
-    return { vx: 0, wz: Math.abs(wz) > 0.2 ? wz : 0.4, reached: false, blockedFront: true };
+
+  let speedScale = Math.max(0.3, 1 - Math.abs(errYaw) / 0.9);
+  if (distGoal < 0.45) {
+    speedScale *= Math.max(0.32, distGoal / 0.45);
+  }
+  // Smooth proportional braking when approaching an obstacle
+  if (sectors.front < slowDist) {
+    speedScale *= Math.max(0.3, (sectors.front - stopDist) / (slowDist - stopDist));
   }
 
   const vx = cfg.maxLinearSpeed * speedScale;
   return { vx, wz, reached: false, blockedFront: false };
+}
+
+/**
+ * Smooth person-following controller: turns continuously toward the character,
+ * keeps a comfortable follow distance, and uses 6-sector lidar clearances for safety.
+ */
+export function computeFollowCommand(
+  robotX: number,
+  robotY: number,
+  robotYaw: number,
+  targetX: number,
+  targetY: number,
+  desiredDistance: number,
+  cfg: Nav2Config,
+  sectors: SectorClearance
+): { vx: number; wz: number; distance: number; status: 'following' | 'holding' | 'avoiding' } {
+  const dx = targetX - robotX;
+  const dy = targetY - robotY;
+  const distance = Math.hypot(dx, dy);
+  const desiredYaw = Math.atan2(dy, dx);
+
+  let errYaw = desiredYaw - robotYaw;
+  while (errYaw > Math.PI) errYaw -= Math.PI * 2;
+  while (errYaw < -Math.PI) errYaw += Math.PI * 2;
+
+  const holdBand = 0.08;
+  const hardStopDist = Math.max(0.45, desiredDistance * 0.62);
+
+  // Rotate cleanly to keep facing the character even while stationary
+  const rawWz = errYaw * 2.2;
+  if (distance <= desiredDistance + holdBand) {
+    const wz =
+      Math.abs(errYaw) < 0.05
+        ? 0
+        : Math.max(-cfg.maxAngularSpeed, Math.min(cfg.maxAngularSpeed, rawWz));
+    return { vx: 0, wz, distance, status: 'holding' };
+  }
+
+  // Only treat the front sector as a non-target obstacle if it is closer than the person
+  const frontBlocked =
+    sectors.front < 0.34 && sectors.front < Math.max(0.3, distance - 0.25);
+
+  const leftClear = sectors.frontLeft * 0.7 + sectors.left * 0.3;
+  const rightClear = sectors.frontRight * 0.7 + sectors.right * 0.3;
+  let avoidBias = 0;
+  const avoidMargin = 0.52;
+  if (sectors.frontLeft < avoidMargin && sectors.frontRight >= avoidMargin) {
+    avoidBias = -0.45 * (1 - sectors.frontLeft / avoidMargin);
+  } else if (sectors.frontRight < avoidMargin && sectors.frontLeft >= avoidMargin) {
+    avoidBias = 0.45 * (1 - sectors.frontRight / avoidMargin);
+  }
+
+  const wz = Math.max(
+    -cfg.maxAngularSpeed,
+    Math.min(cfg.maxAngularSpeed, rawWz + avoidBias)
+  );
+
+  if (frontBlocked || distance < hardStopDist) {
+    const turnDir = leftClear >= rightClear ? 1 : -1;
+    return {
+      vx: 0,
+      wz: frontBlocked ? turnDir * Math.max(0.55, cfg.maxAngularSpeed * 0.75) : wz,
+      distance,
+      status: 'avoiding',
+    };
+  }
+
+  if (Math.abs(errYaw) > 0.85) {
+    return { vx: 0, wz, distance, status: 'following' };
+  }
+
+  // Proportional speed ramp so ATLAS catches up briskly and eases softly into follow distance
+  const distErr = distance - desiredDistance;
+  const distScale = Math.min(1, Math.max(0.28, distErr / 0.85));
+  const headingScale = Math.max(0.32, 1 - Math.abs(errYaw) / 0.95);
+  const vx = cfg.maxLinearSpeed * distScale * headingScale;
+
+  return { vx, wz, distance, status: 'following' };
 }

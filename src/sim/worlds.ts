@@ -1,4 +1,9 @@
-export type WorldId = 'atlas_world' | 'warehouse' | 'hospital' | 'campus';
+export type WorldId =
+  | 'atlas_world'
+  | 'follow_room'
+  | 'warehouse'
+  | 'hospital'
+  | 'campus';
 
 export interface BoxObstacle {
   id: string;
@@ -45,6 +50,14 @@ const ATLAS_ROOM_BOXES: BoxObstacle[] = [
   { id: 'wall_e', x: 3, y: 0, z: 0.25, sx: 0.1, sy: 6.1, sz: 0.5, kind: 'wall' },
   { id: 'wall_w', x: -3, y: 0, z: 0.25, sx: 0.1, sy: 6.1, sz: 0.5, kind: 'wall' },
   { id: 'obs_box', x: 1.2, y: 0.8, z: 0.25, sx: 0.5, sy: 0.5, sz: 0.5, kind: 'obstacle', color: 0xd97706 },
+];
+
+// Clean 8x8 m open room dedicated to character following (no interior clutter)
+const FOLLOW_ROOM_BOXES: BoxObstacle[] = [
+  { id: 'fr_n', x: 0, y: 4.0, z: 0.28, sx: 8.14, sy: 0.14, sz: 0.56, kind: 'wall' },
+  { id: 'fr_s', x: 0, y: -4.0, z: 0.28, sx: 8.14, sy: 0.14, sz: 0.56, kind: 'wall' },
+  { id: 'fr_e', x: 4.0, y: 0, z: 0.28, sx: 0.14, sy: 8.14, sz: 0.56, kind: 'wall' },
+  { id: 'fr_w', x: -4.0, y: 0, z: 0.28, sx: 0.14, sy: 8.14, sz: 0.56, kind: 'wall' },
 ];
 
 const WAREHOUSE_BOXES: BoxObstacle[] = [
@@ -128,6 +141,26 @@ export const WORLDS: Record<WorldId, WorldDefinition> = {
       { x: 2.0, y: -1.8, label: 'SE Corner' },
     ],
   },
+  follow_room: {
+    id: 'follow_room',
+    name: 'Follow Room',
+    subtitle: 'Clean open studio for character following (8×8 m)',
+    groundSize: 22,
+    mapExtent: 9.0,
+    spawnX: -1.8,
+    spawnY: -1.2,
+    spawnYaw: 0.35,
+    defaultStart: { x: -1.8, y: -1.2, yaw: 0.35 },
+    defaultFinish: { x: 2.4, y: 2.2 },
+    boxes: FOLLOW_ROOM_BOXES,
+    cylinders: [],
+    sampleGoals: [
+      { x: 2.4, y: 2.2, label: 'NE Open' },
+      { x: -2.4, y: 2.2, label: 'NW Open' },
+      { x: -2.4, y: -2.2, label: 'SW Open' },
+      { x: 2.4, y: -2.2, label: 'SE Open' },
+    ],
+  },
   warehouse: {
     id: 'warehouse',
     name: 'Warehouse',
@@ -204,6 +237,7 @@ export const WORLDS: Record<WorldId, WorldDefinition> = {
 
 export const WORLD_LIST: WorldDefinition[] = [
   WORLDS.atlas_world,
+  WORLDS.follow_room,
   WORLDS.warehouse,
   WORLDS.hospital,
   WORLDS.campus,

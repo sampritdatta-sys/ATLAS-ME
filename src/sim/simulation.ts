@@ -1,4 +1,4 @@
-import { ATLAS_URDF, LIDAR_SPEC } from './constants.ts';
+import { LIDAR_SPEC } from './constants.ts';
 import {
   DEFAULT_PID_CONFIG,
   Esp32ControllerSim,
@@ -6,6 +6,15 @@ import {
   type PidSample,
 } from './pidController.ts';
 import type { CylinderObstacle, WorldDefinition } from './worlds.ts';
+
+export interface SectorClearance {
+  front: number;
+  frontLeft: number;
+  frontRight: number;
+  left: number;
+  right: number;
+  rear: number;
+}
 
 export interface RobotState {
   simTime: number;
@@ -33,6 +42,8 @@ export interface RobotState {
   scanHitX: Float32Array;
   scanHitY: Float32Array;
   scanHitValid: Uint8Array;
+  sectors: SectorClearance;
+  lastScanMs: number;
   scanCount: number;
   odomCount: number;
   imuCount: number;
@@ -67,6 +78,8 @@ export interface TelemetrySnapshot {
   colliding: boolean;
   minRange: number;
   minFrontRange: number;
+  sectors: SectorClearance;
+  lastScanMs: number;
   maxValidRange: number;
   validRays: number;
   scanCount: number;
@@ -77,7 +90,66 @@ export interface TelemetrySnapshot {
 }
 
 const ROBOT_COLLISION_RADIUS =
-  Math.hypot(ATLAS_URDF.bodyX * 0.5, ATLAS_URDF.bodyY * 0.5) * 0.88;
+  Math.hypot(0.26 * 0.5, 0.18 * 0.5) * 0.88;
+
+const WHEEL_RADIUS = 0.0325;
+const WHEEL_SEPARATION = 0.22;
+const ODOM_HZ = 30;
+const IMU_HZ = 50;
+
+// Precomputed local unit vectors for zero-trig fast lidar rotation
+const LOCAL_COS = new Float32Array(LIDAR_SPEC.samples);
+const LOCAL_SIN = new Float32Array(LIDAR_SPEC.samples);
+const LOCAL_SECTOR = new Uint8Array(LIDAR_SPEC.samples);
+// Sector IDs: 0=front, 1=frontLeft, 2=left, 3=rear, 4=right, 5=frontRight
+(() => {
+  const step = (LIDAR_SPEC.maxAngle - LIDAR_SPEC.minAngle) / LIDAR_SPEC.samples;
+  for (let i = 0; i < LIDAR_SPEC.samples; i++) {
+    const a = LIDAR_SPEC.minAngle + i * step;
+    LOCAL_COS[i] = Math.cos(a);
+    LOCAL_SIN[i] = Math.sin(a);
+    if (a >= -0.45 && a <= 0.45) LOCAL_SECTOR[i] = 0;
+    else if (a > 0.45 && a <= 1.2) LOCAL_SECTOR[i] = 1;
+    else if (a > 1.2 && a <= 2.2) LOCAL_SECTOR[i] = 2;
+    else if (a < -0.45 && a >= -1.2) LOCAL_SECTOR[i] = 5;
+    else if (a < -1.2 && a >= -2.2) LOCAL_SECTOR[i] = 4;
+    else LOCAL_SECTOR[i] = 3;
+  }
+})();
+
+// Pre-cached box bounds for each active world to eliminate per-ray arithmetic
+interface CachedBoxBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+const worldBoxCache = new WeakMap<WorldDefinition, CachedBoxBounds[]>();
+
+function getBoxBounds(world: WorldDefinition): CachedBoxBounds[] {
+  let cached = worldBoxCache.get(world);
+  if (!cached) {
+    cached = world.boxes.map((b) => ({
+      minX: b.x - b.sx * 0.5,
+      maxX: b.x + b.sx * 0.5,
+      minY: b.y - b.sy * 0.5,
+      maxY: b.y + b.sy * 0.5,
+    }));
+    worldBoxCache.set(world, cached);
+  }
+  return cached;
+}
+
+function emptySectors(): SectorClearance {
+  return {
+    front: LIDAR_SPEC.maxRange,
+    frontLeft: LIDAR_SPEC.maxRange,
+    frontRight: LIDAR_SPEC.maxRange,
+    left: LIDAR_SPEC.maxRange,
+    right: LIDAR_SPEC.maxRange,
+    rear: LIDAR_SPEC.maxRange,
+  };
+}
 
 export function createInitialRobotState(world: WorldDefinition): RobotState {
   const n = LIDAR_SPEC.samples;
@@ -107,6 +179,8 @@ export function createInitialRobotState(world: WorldDefinition): RobotState {
     scanHitX: new Float32Array(n),
     scanHitY: new Float32Array(n),
     scanHitValid: new Uint8Array(n),
+    sectors: emptySectors(),
+    lastScanMs: 0,
     scanCount: 0,
     odomCount: 0,
     imuCount: 0,
@@ -146,6 +220,7 @@ export function resetRobotState(
   state.imuAngVelZ = 0;
   state.imuAccelX = 0;
   state.colliding = false;
+  state.sectors = emptySectors();
   state.scanCount = 0;
   state.odomCount = 0;
   state.imuCount = 0;
@@ -211,55 +286,6 @@ function resolveCircleVsCylinder(
   return [px + (dx / dist) * push, py + (dy / dist) * push, true];
 }
 
-function rayIntersectAABB(
-  ox: number,
-  oy: number,
-  dx: number,
-  dy: number,
-  minX: number,
-  minY: number,
-  maxX: number,
-  maxY: number,
-  maxT: number
-): number {
-  let tmin = 0;
-  let tmax = maxT;
-
-  if (Math.abs(dx) < 1e-8) {
-    if (ox < minX || ox > maxX) return Infinity;
-  } else {
-    const inv = 1 / dx;
-    let t1 = (minX - ox) * inv;
-    let t2 = (maxX - ox) * inv;
-    if (t1 > t2) {
-      const tmp = t1;
-      t1 = t2;
-      t2 = tmp;
-    }
-    tmin = Math.max(tmin, t1);
-    tmax = Math.min(tmax, t2);
-    if (tmin > tmax) return Infinity;
-  }
-
-  if (Math.abs(dy) < 1e-8) {
-    if (oy < minY || oy > maxY) return Infinity;
-  } else {
-    const inv = 1 / dy;
-    let t1 = (minY - oy) * inv;
-    let t2 = (maxY - oy) * inv;
-    if (t1 > t2) {
-      const tmp = t1;
-      t1 = t2;
-      t2 = tmp;
-    }
-    tmin = Math.max(tmin, t1);
-    tmax = Math.min(tmax, t2);
-    if (tmin > tmax) return Infinity;
-  }
-
-  return tmin > 0 ? tmin : Infinity;
-}
-
 function rayIntersectCircle(
   ox: number,
   oy: number,
@@ -267,21 +293,19 @@ function rayIntersectCircle(
   dy: number,
   cx: number,
   cy: number,
-  radius: number,
+  rSq: number,
   maxT: number
 ): number {
   const fx = ox - cx;
   const fy = oy - cy;
   const b = fx * dx + fy * dy;
-  const c = fx * fx + fy * fy - radius * radius;
+  // Early reject circles completely behind ray or farther than best hit
+  if (b > 0 && fx * fx + fy * fy > rSq) return Infinity;
+  const c = fx * fx + fy * fy - rSq;
   const disc = b * b - c;
   if (disc < 0) return Infinity;
-  const sqrtD = Math.sqrt(disc);
-  const t1 = -b - sqrtD;
-  if (t1 > 0 && t1 <= maxT) return t1;
-  const t2 = -b + sqrtD;
-  if (t2 > 0 && t2 <= maxT) return t2;
-  return Infinity;
+  const t1 = -b - Math.sqrt(disc);
+  return t1 > 0 && t1 < maxT ? t1 : Infinity;
 }
 
 export function computeLidarScan(
@@ -289,62 +313,92 @@ export function computeLidarScan(
   world: WorldDefinition,
   dynamicObstacles: CylinderObstacle[]
 ): void {
-  const { samples, minAngle, maxAngle, minRange, maxRange, resolution } =
-    LIDAR_SPEC;
-  const angleStep = (maxAngle - minAngle) / samples;
+  const tStart = performance.now();
+  const { samples, minRange, maxRange, resolution } = LIDAR_SPEC;
+  const invRes = 1 / resolution;
   const ox = state.x;
   const oy = state.y;
+  const cosY = Math.cos(state.yaw);
+  const sinY = Math.sin(state.yaw);
+  const boxes = getBoxBounds(world);
+  const bLen = boxes.length;
+  const cyls = world.cylinders;
+  const cLen = cyls.length;
+  const dLen = dynamicObstacles.length;
+
+  let sFront: number = maxRange;
+  let sFL: number = maxRange;
+  let sL: number = maxRange;
+  let sRear: number = maxRange;
+  let sR: number = maxRange;
+  let sFR: number = maxRange;
 
   for (let i = 0; i < samples; i++) {
-    const localAngle = minAngle + i * angleStep;
-    const worldAngle = state.yaw + localAngle;
-    const dx = Math.cos(worldAngle);
-    const dy = Math.sin(worldAngle);
+    const lc = LOCAL_COS[i];
+    const ls = LOCAL_SIN[i];
+    const dx = cosY * lc - sinY * ls;
+    const dy = sinY * lc + cosY * ls;
+    const invDx = Math.abs(dx) < 1e-8 ? 1e30 : 1 / dx;
+    const invDy = Math.abs(dy) < 1e-8 ? 1e30 : 1 / dy;
 
     let best: number = maxRange;
     let hit = false;
 
-    for (let b = 0; b < world.boxes.length; b++) {
-      const box = world.boxes[b];
-      const hx = box.sx * 0.5;
-      const hy = box.sy * 0.5;
-      const t = rayIntersectAABB(
-        ox,
-        oy,
-        dx,
-        dy,
-        box.x - hx,
-        box.y - hy,
-        box.x + hx,
-        box.y + hy,
-        best
-      );
+    for (let b = 0; b < bLen; b++) {
+      const box = boxes[b];
+      let tmin = 0;
+      let tmax = best;
+
+      let t1 = (box.minX - ox) * invDx;
+      let t2 = (box.maxX - ox) * invDx;
+      if (t1 > t2) {
+        const tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+      }
+      if (t1 > tmin) tmin = t1;
+      if (t2 < tmax) tmax = t2;
+      if (tmin > tmax) continue;
+
+      t1 = (box.minY - oy) * invDy;
+      t2 = (box.maxY - oy) * invDy;
+      if (t1 > t2) {
+        const tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+      }
+      if (t1 > tmin) tmin = t1;
+      if (t2 < tmax) tmax = t2;
+      if (tmin > tmax) continue;
+
+      if (tmin > 0 && tmin < best) {
+        best = tmin;
+        hit = true;
+      }
+    }
+
+    for (let c = 0; c < cLen; c++) {
+      const cyl = cyls[c];
+      const t = rayIntersectCircle(ox, oy, dx, dy, cyl.x, cyl.y, cyl.radius * cyl.radius, best);
       if (t < best) {
         best = t;
         hit = true;
       }
     }
 
-    for (let c = 0; c < world.cylinders.length; c++) {
-      const cyl = world.cylinders[c];
-      const t = rayIntersectCircle(ox, oy, dx, dy, cyl.x, cyl.y, cyl.radius, best);
-      if (t < best) {
-        best = t;
-        hit = true;
-      }
-    }
-
-    for (let d = 0; d < dynamicObstacles.length; d++) {
+    for (let d = 0; d < dLen; d++) {
       const dyn = dynamicObstacles[d];
-      const t = rayIntersectCircle(ox, oy, dx, dy, dyn.x, dyn.y, dyn.radius, best);
+      const t = rayIntersectCircle(ox, oy, dx, dy, dyn.x, dyn.y, dyn.radius * dyn.radius, best);
       if (t < best) {
         best = t;
         hit = true;
       }
     }
 
+    let rangeOut: number = maxRange;
     if (hit && best >= minRange && best <= maxRange) {
-      const quantized = Math.round(best / resolution) * resolution;
+      const quantized = Math.round(best * invRes) * resolution;
+      rangeOut = quantized;
       state.scanRanges[i] = quantized;
       state.scanHitX[i] = ox + dx * quantized;
       state.scanHitY[i] = oy + dy * quantized;
@@ -355,25 +409,38 @@ export function computeLidarScan(
       state.scanHitY[i] = oy + dy * maxRange;
       state.scanHitValid[i] = 0;
     }
+
+    // Track minimum clearance across 6 directional sectors in the same single pass
+    const sec = LOCAL_SECTOR[i];
+    if (sec === 0) {
+      if (rangeOut < sFront) sFront = rangeOut;
+    } else if (sec === 1) {
+      if (rangeOut < sFL) sFL = rangeOut;
+    } else if (sec === 2) {
+      if (rangeOut < sL) sL = rangeOut;
+    } else if (sec === 3) {
+      if (rangeOut < sRear) sRear = rangeOut;
+    } else if (sec === 4) {
+      if (rangeOut < sR) sR = rangeOut;
+    } else {
+      if (rangeOut < sFR) sFR = rangeOut;
+    }
   }
 
+  state.sectors.front = sFront;
+  state.sectors.frontLeft = sFL;
+  state.sectors.left = sL;
+  state.sectors.rear = sRear;
+  state.sectors.right = sR;
+  state.sectors.frontRight = sFR;
+
+  state.lastScanMs = performance.now() - tStart;
   state.scanCount += 1;
   state.lastScanTime = state.simTime;
 }
 
 export function getMinFrontScanRange(state: RobotState): number {
-  const { samples, minAngle, maxAngle, maxRange } = LIDAR_SPEC;
-  const step = (maxAngle - minAngle) / samples;
-  let minFront: number = maxRange;
-  for (let i = 0; i < samples; i++) {
-    if (!state.scanHitValid[i]) continue;
-    const localAngle = minAngle + i * step;
-    if (Math.abs(localAngle) <= 0.55) {
-      const r = state.scanRanges[i];
-      if (r < minFront) minFront = r;
-    }
-  }
-  return minFront;
+  return state.sectors.front;
 }
 
 export function stepSimulation(
@@ -382,17 +449,16 @@ export function stepSimulation(
   world: WorldDefinition,
   dynamicObstacles: CylinderObstacle[],
   pidConfig: PidConfig = DEFAULT_PID_CONFIG,
-  watchdogActiveTest = false
+  watchdogActiveTest = false,
+  scanRateHz = 20
 ): { didScan: boolean; didOdom: boolean } {
   const clampedDt = Math.min(Math.max(dt, 0), 0.05);
   state.simTime += clampedDt;
 
-  // Compute desired left/right wheel angular velocity from /cmd_vel
-  const halfSep = ATLAS_URDF.wheelSeparation * 0.5;
-  const targetLeftRad = (state.cmdVx - state.cmdWz * halfSep) / ATLAS_URDF.wheelR;
-  const targetRightRad = (state.cmdVx + state.cmdWz * halfSep) / ATLAS_URDF.wheelR;
+  const halfSep = WHEEL_SEPARATION * 0.5;
+  const targetLeftRad = (state.cmdVx - state.cmdWz * halfSep) / WHEEL_RADIUS;
+  const targetRightRad = (state.cmdVx + state.cmdWz * halfSep) / WHEEL_RADIUS;
 
-  // Run closed-loop ESP32 PID controller (including watchdog timeout)
   const timeSinceCmdMs = watchdogActiveTest
     ? pidConfig.watchdogMs + 100
     : Math.max(0, (state.simTime - state.lastCmdSimTime) * 1000);
@@ -414,12 +480,11 @@ export function stepSimulation(
   state.rightTicks = state.esp32.right.encoderTicks;
   state.watchdogTripped = state.esp32.watchdogTripped;
 
-  // Forward differential drive kinematics from actual wheel speeds
-  const vLeft = leftRad * ATLAS_URDF.wheelR;
-  const vRight = rightRad * ATLAS_URDF.wheelR;
+  const vLeft = leftRad * WHEEL_RADIUS;
+  const vRight = rightRad * WHEEL_RADIUS;
   state.prevVx = state.vx;
   state.vx = (vRight + vLeft) * 0.5;
-  state.wz = (vRight - vLeft) / ATLAS_URDF.wheelSeparation;
+  state.wz = (vRight - vLeft) / WHEEL_SEPARATION;
 
   const midYaw = state.yaw + state.wz * clampedDt * 0.5;
   let nextX = state.x + state.vx * Math.cos(midYaw) * clampedDt;
@@ -476,8 +541,7 @@ export function stepSimulation(
     if (hit) collided = true;
   }
 
-  const stepDist = Math.hypot(nextX - state.x, nextY - state.y);
-  state.totalDistance += stepDist;
+  state.totalDistance += Math.hypot(nextX - state.x, nextY - state.y);
   state.x = nextX;
   state.y = nextY;
   state.yaw = nextYaw;
@@ -485,8 +549,7 @@ export function stepSimulation(
   state.leftWheelAngle += state.leftWheelVel * clampedDt;
   state.rightWheelAngle += state.rightWheelVel * clampedDt;
 
-  // Simulated MPU6050 IMU update (50 Hz)
-  if (state.simTime - state.lastImuTime >= 1 / ATLAS_URDF.imuPublishHz) {
+  if (state.simTime - state.lastImuTime >= 1 / IMU_HZ) {
     state.lastImuTime = state.simTime;
     state.imuAngVelZ = state.wz;
     state.imuAccelX = clampedDt > 1e-4 ? (state.vx - state.prevVx) / clampedDt : 0;
@@ -494,14 +557,15 @@ export function stepSimulation(
   }
 
   let didOdom = false;
-  if (state.simTime - state.lastOdomTime >= 1 / ATLAS_URDF.odomPublishHz) {
+  if (state.simTime - state.lastOdomTime >= 1 / ODOM_HZ) {
     state.lastOdomTime = state.simTime;
     state.odomCount += 1;
     didOdom = true;
   }
 
   let didScan = false;
-  if (state.simTime - state.lastScanTime >= 1 / LIDAR_SPEC.updateRateHz) {
+  const effectiveRate = Math.max(5, Math.min(40, scanRateHz));
+  if (state.simTime - state.lastScanTime >= 1 / effectiveRate) {
     computeLidarScan(state, world, dynamicObstacles);
     didScan = true;
   }
@@ -545,7 +609,9 @@ export function buildTelemetrySnapshot(state: RobotState): TelemetrySnapshot {
     imuAccelX: state.imuAccelX,
     colliding: state.colliding,
     minRange: Number.isFinite(minRange) ? minRange : LIDAR_SPEC.maxRange,
-    minFrontRange: getMinFrontScanRange(state),
+    minFrontRange: state.sectors.front,
+    sectors: { ...state.sectors },
+    lastScanMs: state.lastScanMs,
     maxValidRange,
     validRays,
     scanCount: state.scanCount,
