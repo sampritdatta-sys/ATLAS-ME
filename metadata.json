@@ -1,0 +1,5 @@
+{
+  "name": "ATLAS Simulation",
+  "description": "Interactive 3D browser simulation of the ATLAS differential-drive robot with 360-degree lidar, odometry, SLAM preview, and teleoperation controls.",
+  "requestFramePermissions": []
+}
