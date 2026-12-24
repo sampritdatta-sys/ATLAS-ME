@@ -1081,7 +1081,19 @@ export function AtlasViewport({
     let disposed = false;
     let lastNow = performance.now();
     let lastUiPush = 0;
+    let lastScanUiPush = 0;
     let userTransitionActive = false;
+    const charCollider: CylinderObstacle = {
+      id: 'follow_character_collider',
+      x: 0,
+      y: 0,
+      z: 0.25,
+      radius: CHARACTER_RADIUS,
+      length: 1.5,
+      color: 0x7c3aed,
+      dynamic: true,
+    };
+    const simObstaclesScratch: CylinderObstacle[] = [];
 
     const stopAutoTransition = () => {
       userTransitionActive = false;
@@ -1177,6 +1189,7 @@ export function AtlasViewport({
         lastResetRef.current = opts.resetToken;
         resetTrail();
         collidedDuringNav = false;
+        blockedCooldown = 0;
         syncLidarVisuals(state);
         callbacksRef.current.onScanUpdate();
         callbacksRef.current.onTelemetry(buildTelemetrySnapshot(state));
@@ -1256,6 +1269,7 @@ export function AtlasViewport({
         if (navCmd.reached) {
           state.cmdVx = 0;
           state.cmdWz = 0;
+          state.lastCmdSimTime = state.simTime;
           const hadCol = collidedDuringNav;
           collidedDuringNav = false;
           callbacksRef.current.onGoalReached(hadCol);
@@ -1273,6 +1287,15 @@ export function AtlasViewport({
             blockedCooldown = 0;
           }
         }
+      } else if (
+        !opts.paused &&
+        !opts.watchdogTest &&
+        state.cmdVx === 0 &&
+        state.cmdWz === 0
+      ) {
+        // Keep a normal zero-velocity heartbeat while intentionally idle/parked
+        // so the ESP32 watchdog only trips on real dropouts or the test button.
+        state.lastCmdSimTime = state.simTime;
       }
 
       // Sync 3D Start Pad and Finish Gate positions (hide in clean Follow mode)
@@ -1317,21 +1340,19 @@ export function AtlasViewport({
       _prevRobotPos.set(state.x, 0, -state.y);
 
       if (!opts.paused) {
-        const simObstacles: CylinderObstacle[] = showCharacter
-          ? [
-              ...opts.dynamicObstacles,
-              {
-                id: 'follow_character_collider',
-                x: char.x,
-                y: char.y,
-                z: 0.25,
-                radius: CHARACTER_RADIUS,
-                length: 1.5,
-                color: 0x7c3aed,
-                dynamic: true,
-              },
-            ]
-          : opts.dynamicObstacles;
+        let simObstacles: CylinderObstacle[];
+        if (showCharacter) {
+          charCollider.x = char.x;
+          charCollider.y = char.y;
+          simObstaclesScratch.length = 0;
+          for (let i = 0; i < opts.dynamicObstacles.length; i++) {
+            simObstaclesScratch.push(opts.dynamicObstacles[i]);
+          }
+          simObstaclesScratch.push(charCollider);
+          simObstacles = simObstaclesScratch;
+        } else {
+          simObstacles = opts.dynamicObstacles;
+        }
 
         const { didScan } = stepSimulation(
           state,
@@ -1347,11 +1368,14 @@ export function AtlasViewport({
         }
         if (didScan) {
           occupancyGridRef.current.integrateScan(state);
-          if (state.scanCount % 4 === 0 || opts.exploring) {
+          if (state.scanCount % 8 === 0) {
             occupancyGridRef.current.detectFrontiers(state.x, state.y);
           }
           syncLidarVisuals(state);
-          callbacksRef.current.onScanUpdate();
+          if (now - lastScanUiPush >= 125) {
+            lastScanUiPush = now;
+            callbacksRef.current.onScanUpdate();
+          }
         }
       }
 
@@ -1369,10 +1393,6 @@ export function AtlasViewport({
       robot.baseAxes.visible = opts.showTfFrames;
       robot.lidarAxes.visible = opts.showTfFrames;
       trailLine.visible = opts.showOdomTrail;
-
-      if (followInfo && now - lastUiPush >= 90) {
-        callbacksRef.current.onFollowTelemetry?.(followInfo);
-      }
 
       // Sync Nav2 path + goal marker
       if (opts.navGoal) {
@@ -1430,9 +1450,12 @@ export function AtlasViewport({
       controls.update();
       renderer.render(scene, camera);
 
-      if (now - lastUiPush >= 90) {
+      if (now - lastUiPush >= 150) {
         lastUiPush = now;
         callbacksRef.current.onTelemetry(buildTelemetrySnapshot(state));
+        if (followInfo) {
+          callbacksRef.current.onFollowTelemetry?.(followInfo);
+        }
       }
 
       if (isSoftwareGl) afterDraw(tick);

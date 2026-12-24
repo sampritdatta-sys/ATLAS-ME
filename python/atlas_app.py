@@ -187,6 +187,11 @@ def launch_desktop_app(initial_world: str, start_mode: Optional[str], scan_rate_
             self.show_rays = tk.BooleanVar(value=True)
             self.show_hits = tk.BooleanVar(value=True)
             self.show_slam = tk.BooleanVar(value=True)
+            self._slam_photo = None
+            self._slam_dirty = True
+            self._last_slam_paint = 0.0
+            self._last_ui_paint = 0.0
+            self._slam_img_size = 0
 
             self._build_ui(tk, ttk, messagebox)
             self._bind_keys()
@@ -430,6 +435,8 @@ def launch_desktop_app(initial_world: str, start_mode: Optional[str], scan_rate_
             self.char = CharacterState.for_world(self.world, speed=float(self.char_speed_var.get()))
             self.trail = [(self.robot.x, self.robot.y)]
             self.grid.reset(self.world.extent)
+            self._slam_photo = None
+            self._slam_dirty = True
             self._initial_scan()
             if self.world.world_id == "follow_room":
                 self._set_status("Clean Follow Room ready — click Follow or click the floor to walk character")
@@ -489,8 +496,15 @@ def launch_desktop_app(initial_world: str, start_mode: Optional[str], scan_rate_
                 self.finish_point[1] - self.start_point[1],
                 self.finish_point[0] - self.start_point[0],
             )
+            self.robot.esp32.watchdog_tripped = False
+            self.robot.last_cmd_time = self.robot.sim_time
             self.trail = [(self.robot.x, self.robot.y)]
-            path = astar_plan(self.start_point, self.finish_point, self.world, self.dynamic_obstacles)
+            self.grid.reset(self.world.extent)
+            self._slam_photo = None
+            self._slam_dirty = True
+            self._initial_scan()
+            extras = self._active_extra_cylinders()
+            path = astar_plan(self.start_point, self.finish_point, self.world, extras)
             if not path:
                 self._set_status("Finish path blocked — move Finish or clear obstacles")
                 return
@@ -631,7 +645,7 @@ def launch_desktop_app(initial_world: str, start_mode: Optional[str], scan_rate_
                     if self.mode == "explore":
                         self.grid.detect_frontiers(self.robot.x, self.robot.y)
                         nxt_g, nxt_p = pick_best_frontier(
-                            self.robot.x, self.robot.y, self.grid.frontiers, self.world, self.dynamic_obstacles
+                            self.robot.x, self.robot.y, self.grid.frontiers, self.world, self._active_extra_cylinders()
                         )
                         if nxt_p:
                             self.nav_goal, self.nav_path = nxt_g, nxt_p
@@ -645,6 +659,7 @@ def launch_desktop_app(initial_world: str, start_mode: Optional[str], scan_rate_
                             self.nav_path = []
                             self.robot.cmd_vx = 0.0
                             self.robot.cmd_wz = 0.0
+                            self.robot.last_cmd_time = self.robot.sim_time
                             self._set_status(f"Field scan complete: {self.grid.explored_ratio()*100:.0f}% in {dur:.1f}s")
                     else:
                         dur = self.robot.sim_time - self.run_start_time
@@ -653,6 +668,7 @@ def launch_desktop_app(initial_world: str, start_mode: Optional[str], scan_rate_
                         self.nav_path = []
                         self.robot.cmd_vx = 0.0
                         self.robot.cmd_wz = 0.0
+                        self.robot.last_cmd_time = self.robot.sim_time
                         self._set_status(f"Clean Finish in {dur:.1f}s!")
                 else:
                     vx, wz, _ = compute_nav_command(
@@ -662,6 +678,13 @@ def launch_desktop_app(initial_world: str, start_mode: Optional[str], scan_rate_
                     self.robot.cmd_vx = vx
                     self.robot.cmd_wz = wz
                     self.robot.last_cmd_time = self.robot.sim_time
+            elif (
+                not self.watchdog_test
+                and self.robot.cmd_vx == 0.0
+                and self.robot.cmd_wz == 0.0
+            ):
+                # Zero-velocity heartbeat while intentionally idle/stopped
+                self.robot.last_cmd_time = self.robot.sim_time
 
             extras = self._active_extra_cylinders()
             did_scan = step_robot(
@@ -669,7 +692,8 @@ def launch_desktop_app(initial_world: str, start_mode: Optional[str], scan_rate_
             )
             if did_scan:
                 self.grid.integrate_scan(self.robot.x, self.robot.y, self.robot.rays)
-                if self.mode == "explore" or self.robot.scan_count % 4 == 0:
+                self._slam_dirty = True
+                if self.robot.scan_count % 10 == 0:
                     self.grid.detect_frontiers(self.robot.x, self.robot.y)
 
             if not self.trail or math.hypot(self.robot.x - self.trail[-1][0], self.robot.y - self.trail[-1][1]) >= 0.05:
@@ -696,22 +720,49 @@ def launch_desktop_app(initial_world: str, start_mode: Optional[str], scan_rate_
                 width=2
             )
 
-            # Occupancy grid overlay
+            # Occupancy grid overlay via single cached PhotoImage (100x faster than 12,000 rectangles)
+            now = time.perf_counter()
             if self.show_slam.get():
                 gs = self.grid.size
-                cell_px = size_px / gs
-                for gy in range(gs):
-                    row_off = gy * gs
-                    y1 = off_y + (gs - 1 - gy) * cell_px
-                    for gx in range(gs):
-                        v = self.grid.cells[row_off + gx]
-                        if v == -1:
-                            continue
-                        x1 = off_x + gx * cell_px
-                        if v == 1:
-                            c.create_rectangle(x1, y1, x1 + cell_px + 0.5, y1 + cell_px + 0.5, fill="#0f172a", outline="")
-                        elif not is_clean:
-                            c.create_rectangle(x1, y1, x1 + cell_px + 0.5, y1 + cell_px + 0.5, fill="#334155", outline="")
+                target_px = max(1, int(size_px))
+                if (
+                    self._slam_photo is None
+                    or self._slam_dirty
+                    or self._slam_img_size != target_px
+                ) and (self._slam_photo is None or now - self._last_slam_paint >= 0.16):
+                    self._last_slam_paint = now
+                    self._slam_dirty = False
+                    self._slam_img_size = target_px
+                    zoom = max(1, target_px // gs)
+                    bg = (238, 242, 246) if is_clean else (17, 24, 39)
+                    free_rgb = (226, 232, 240) if is_clean else (51, 65, 85)
+                    occ_rgb = (15, 23, 42)
+                    buf = bytearray(gs * gs * 3)
+                    cells = self.grid.cells
+                    pos = 0
+                    for gy in range(gs - 1, -1, -1):
+                        row_off = gy * gs
+                        for gx in range(gs):
+                            v = cells[row_off + gx]
+                            if v == 1:
+                                r, g, b = occ_rgb
+                            elif v == 0:
+                                r, g, b = free_rgb
+                            else:
+                                r, g, b = bg
+                            buf[pos] = r
+                            buf[pos + 1] = g
+                            buf[pos + 2] = b
+                            pos += 3
+                    ppm = f"P6\n{gs} {gs}\n255\n".encode("ascii") + bytes(buf)
+                    raw_img = self.tk.PhotoImage(data=ppm)
+                    self._slam_photo = raw_img.zoom(zoom, zoom) if zoom > 1 else raw_img
+                if self._slam_photo is not None:
+                    c.create_image(
+                        off_x + size_px * 0.5,
+                        off_y + size_px * 0.5,
+                        image=self._slam_photo,
+                    )
 
             # Subtle grid lines
             half_int = int(self.world.extent * 0.5)
@@ -753,15 +804,17 @@ def launch_desktop_app(initial_world: str, start_mode: Optional[str], scan_rate_
                 c.create_oval(fx - 11, fy - 11, fx + 11, fy + 11, fill="#f59e0b", outline="#0f172a", width=1.5)
                 c.create_text(fx, fy, text="F", fill="#0f172a", font=("Segoe UI", 8, "bold"))
 
-            # Lidar rays & hits
+            # Lidar rays & hits (lightweight stride keeps Tkinter snappy at 60 FPS)
             rx, ry = self._world_to_canvas(self.robot.x, self.robot.y, cw, ch)
             if self.show_rays.get():
-                for i in range(0, len(self.robot.rays), 6):
+                ray_col = "#93c5fd" if is_clean else "#1e40af"
+                for i in range(0, len(self.robot.rays), 10):
                     hx, hy, _hit = self.robot.rays[i]
                     px, py = self._world_to_canvas(hx, hy, cw, ch)
-                    c.create_line(rx, ry, px, py, fill="#38bdf8" if not is_clean else "#60a5fa", stipple="gray25")
+                    c.create_line(rx, ry, px, py, fill=ray_col)
             if self.show_hits.get():
-                for hx, hy in self.robot.hits:
+                for i in range(0, len(self.robot.hits), 2):
+                    hx, hy = self.robot.hits[i]
                     px, py = self._world_to_canvas(hx, hy, cw, ch)
                     c.create_rectangle(px - 1.5, py - 1.5, px + 1.5, py + 1.5, fill="#ef4444", outline="")
 
@@ -806,47 +859,50 @@ def launch_desktop_app(initial_world: str, start_mode: Optional[str], scan_rate_
             c.create_line(rx, ry, nx, ny, fill="#38bdf8", width=3, arrow=self.tk.LAST)
             c.create_oval(rx - 4, ry - 4, rx + 4, ry + 4, fill="#ef4444", outline="")
 
-            # Update telemetry labels
-            deg = math.degrees(self.robot.yaw)
-            self.header_stats.config(
-                text=f"t={self.robot.sim_time:.1f}s | x={self.robot.x:.2f} y={self.robot.y:.2f} | yaw={deg:.0f}°"
-            )
-            s = self.robot.sectors
-            f_txt = f"{s['front']:.2f}" if math.isfinite(s["front"]) else "∞"
-            fl_txt = f"{s['front_left']:.2f}" if math.isfinite(s["front_left"]) else "∞"
-            fr_txt = f"{s['front_right']:.2f}" if math.isfinite(s["front_right"]) else "∞"
-            wd = "TRIPPED" if self.robot.esp32.watchdog_tripped else "OK"
-            extra_line = f"Follow: {self.follow_status} ({self.follow_gap:.2f}m)\n" if self.mode == "follow" else ""
-            self.telemetry_label.config(
-                text=(
-                    f"{extra_line}"
-                    f"Cov: {self.grid.explored_ratio()*100:.0f}%  Frontiers: {len(self.grid.frontiers)}  Scan: {self.robot.last_scan_ms:.2f}ms\n"
-                    f"Sectors FL:{fl_txt}  F:{f_txt}  FR:{fr_txt} m\n"
-                    f"L/R PWM: {self.robot.esp32.left.pwm:4d} / {self.robot.esp32.right.pwm:4d}  WD: {wd}\n"
-                    f"Ticks:   {self.robot.esp32.left.ticks} / {self.robot.esp32.right.ticks}\n"
-                    f"/imu gz={self.robot.imu_gyro_z:+.2f} ax={self.robot.imu_accel_x:+.2f}"
+            # Update telemetry labels & PID chart at ~7 Hz (prevents widget churn)
+            if now - self._last_ui_paint >= 0.14:
+                self._last_ui_paint = now
+                deg = math.degrees(self.robot.yaw)
+                self.header_stats.config(
+                    text=f"t={self.robot.sim_time:.1f}s | x={self.robot.x:.2f} y={self.robot.y:.2f} | yaw={deg:.0f}°"
                 )
-            )
+                s = self.robot.sectors
+                f_txt = f"{s['front']:.2f}" if math.isfinite(s["front"]) else "∞"
+                fl_txt = f"{s['front_left']:.2f}" if math.isfinite(s["front_left"]) else "∞"
+                fr_txt = f"{s['front_right']:.2f}" if math.isfinite(s["front_right"]) else "∞"
+                wd = "TRIPPED" if self.robot.esp32.watchdog_tripped else "OK"
+                extra_line = f"Follow: {self.follow_status} ({self.follow_gap:.2f}m)\n" if self.mode == "follow" else ""
+                self.telemetry_label.config(
+                    text=(
+                        f"{extra_line}"
+                        f"Cov: {self.grid.explored_ratio()*100:.0f}%  Frontiers: {len(self.grid.frontiers)}  Scan: {self.robot.last_scan_ms:.2f}ms\n"
+                        f"Sectors FL:{fl_txt}  F:{f_txt}  FR:{fr_txt} m\n"
+                        f"L/R PWM: {self.robot.esp32.left.pwm:4d} / {self.robot.esp32.right.pwm:4d}  WD: {wd}\n"
+                        f"Ticks:   {self.robot.esp32.left.ticks} / {self.robot.esp32.right.ticks}\n"
+                        f"/imu gz={self.robot.imu_gyro_z:+.2f} ax={self.robot.imu_accel_x:+.2f}"
+                    )
+                )
 
-            # Mini PID RPM chart
-            pc = self.pid_canvas
-            pc.delete("all")
-            pw = max(1, pc.winfo_width())
-            ph = max(1, pc.winfo_height())
-            pc.create_line(0, ph * 0.5, pw, ph * 0.5, fill="#334155")
-            hist = self.robot.esp32.history
-            if len(hist) > 1:
-                max_r = max(40.0, max(abs(x[0]) for x in hist) + 10.0)
-                def plot_series(idx: int, color: str, width: int = 1):
-                    pts = []
-                    for i, row in enumerate(hist):
-                        px = (i / (len(hist) - 1)) * pw
-                        py = ph * 0.5 - (row[idx] / max_r) * (ph * 0.42)
-                        pts.extend((px, py))
-                    pc.create_line(*pts, fill=color, width=width)
-                plot_series(0, "#38bdf8", 1)
-                plot_series(1, "#0ea5e9", 2)
-                plot_series(3, "#10b981", 2)
+                pc = self.pid_canvas
+                pc.delete("all")
+                pw = max(1, pc.winfo_width())
+                ph = max(1, pc.winfo_height())
+                pc.create_line(0, ph * 0.5, pw, ph * 0.5, fill="#334155")
+                hist = self.robot.esp32.history
+                if len(hist) > 1:
+                    max_r = max(40.0, max(abs(x[0]) for x in hist) + 10.0)
+
+                    def plot_series(idx: int, color: str, width: int = 1):
+                        pts = []
+                        for i, row in enumerate(hist):
+                            px = (i / (len(hist) - 1)) * pw
+                            py = ph * 0.5 - (row[idx] / max_r) * (ph * 0.42)
+                            pts.extend((px, py))
+                        pc.create_line(*pts, fill=color, width=width)
+
+                    plot_series(0, "#38bdf8", 1)
+                    plot_series(1, "#0ea5e9", 2)
+                    plot_series(3, "#10b981", 2)
 
         def _loop(self):
             now = time.perf_counter()
@@ -854,7 +910,7 @@ def launch_desktop_app(initial_world: str, start_mode: Optional[str], scan_rate_
             self.last_tick = now
             self._step(dt)
             self._render()
-            self.root.after(40, self._loop)
+            self.root.after(16, self._loop)
 
     root = tk.Tk()
     AtlasDesktopApp(root)

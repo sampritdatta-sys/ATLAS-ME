@@ -46,6 +46,7 @@ import {
   type Nav2Config,
 } from './sim/constants.ts';
 import {
+  CHARACTER_RADIUS,
   createInitialCharacterState,
   type CharacterPattern,
 } from './sim/character.ts';
@@ -59,6 +60,7 @@ import {
 } from './sim/planner.ts';
 import {
   buildTelemetrySnapshot,
+  computeLidarScan,
   createInitialRobotState,
   resetRobotState,
   type TelemetrySnapshot,
@@ -273,6 +275,22 @@ export default function App() {
     );
     characterStateRef.current = createInitialCharacterState(world);
     characterStateRef.current.speed = charSpeed;
+    const resetObs: CylinderObstacle[] =
+      world.id === 'follow_room'
+        ? [
+            ...[],
+            {
+              id: 'character',
+              x: characterStateRef.current.x,
+              y: characterStateRef.current.y,
+              z: 0.75,
+              radius: CHARACTER_RADIUS,
+              length: 1.5,
+              dynamic: true,
+            },
+          ]
+        : [];
+    computeLidarScan(robotStateRef.current, world, resetObs);
     occupancyGridRef.current.resize(world.mapExtent, 0.05);
     occupancyGridRef.current.integrateScan(robotStateRef.current);
     setActiveCommand(null);
@@ -403,8 +421,32 @@ export default function App() {
       st.cmdWz = 0;
       st.totalDistance = 0;
       st.colliding = false;
+      st.watchdogTripped = false;
       st.lastCmdSimTime = st.simTime;
+      st.lastScanTime = -1;
       st.esp32.reset();
+      setActiveCommand(null);
+
+      const planningObs: CylinderObstacle[] =
+        world.id === 'follow_room'
+          ? [
+              ...dynamicObstacles,
+              {
+                id: 'character',
+                x: characterStateRef.current.x,
+                y: characterStateRef.current.y,
+                z: 0.75,
+                radius: CHARACTER_RADIUS,
+                length: 1.5,
+                dynamic: true,
+              },
+            ]
+          : dynamicObstacles;
+
+      // Refresh lidar immediately at the Start pose so clearances are never stale
+      computeLidarScan(st, world, planningObs);
+      occupancyGridRef.current.resize(world.mapExtent, 0.05);
+      occupancyGridRef.current.integrateScan(st);
 
       runStartTimeRef.current = st.simTime;
       runStartDistRef.current = 0;
@@ -418,7 +460,7 @@ export default function App() {
           finishPoint.x,
           finishPoint.y,
           world,
-          dynamicObstacles,
+          planningObs,
           navConfig.inflationRadius
         );
         if (!path) {
@@ -651,13 +693,28 @@ export default function App() {
   const handleNavBlocked = useCallback(() => {
     if (!navGoal) return;
     const st = robotStateRef.current;
+    const planningObs: CylinderObstacle[] =
+      world.id === 'follow_room'
+        ? [
+            ...dynamicObstacles,
+            {
+              id: 'character',
+              x: characterStateRef.current.x,
+              y: characterStateRef.current.y,
+              z: 0.75,
+              radius: CHARACTER_RADIUS,
+              length: 1.5,
+              dynamic: true,
+            },
+          ]
+        : dynamicObstacles;
     const replanned = planGlobalPath(
       st.x,
       st.y,
       navGoal.x,
       navGoal.y,
       world,
-      dynamicObstacles,
+      planningObs,
       navConfig.inflationRadius
     );
     if (replanned) {
@@ -673,7 +730,7 @@ export default function App() {
         st.y,
         frontiers,
         world,
-        dynamicObstacles,
+        planningObs,
         navConfig.inflationRadius
       );
       if (alt) {

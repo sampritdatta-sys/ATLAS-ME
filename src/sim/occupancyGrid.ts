@@ -21,6 +21,9 @@ export class OccupancyGrid {
   originY: number;
   logOdds: Float32Array;
   frontiers: FrontierTarget[] = [];
+  private frontierMask: Uint8Array;
+  private visitedMask: Uint8Array;
+  private bfsQueue: number[] = [];
 
   constructor(
     cellSize: number = WORLD_SPEC.mapCellSize,
@@ -33,6 +36,8 @@ export class OccupancyGrid {
     this.originX = -(size * cellSize) / 2;
     this.originY = -(size * cellSize) / 2;
     this.logOdds = new Float32Array(size * size);
+    this.frontierMask = new Uint8Array(size * size);
+    this.visitedMask = new Uint8Array(size * size);
   }
 
   resize(extent: number, cellSize = this.cellSize): void {
@@ -43,6 +48,8 @@ export class OccupancyGrid {
     this.originX = -(size * cellSize) / 2;
     this.originY = -(size * cellSize) / 2;
     this.logOdds = new Float32Array(size * size);
+    this.frontierMask = new Uint8Array(size * size);
+    this.visitedMask = new Uint8Array(size * size);
     this.frontiers = [];
   }
 
@@ -128,7 +135,8 @@ export class OccupancyGrid {
     const w = this.width;
     const h = this.height;
     const grid = this.logOdds;
-    const isFrontier = new Uint8Array(w * h);
+    const isFrontier = this.frontierMask;
+    isFrontier.fill(0);
 
     for (let y = 2; y < h - 2; y++) {
       const row = y * w;
@@ -136,24 +144,27 @@ export class OccupancyGrid {
         const idx = row + x;
         // Must be clearly known free space
         if (grid[idx] >= -0.15) continue;
-        // Check 4-neighbors for unknown cell and ensure no occupied wall right next to it
-        let hasUnknown = false;
-        let nearWall = false;
-        const nIdx = [idx - 1, idx + 1, idx - w, idx + w];
-        for (let k = 0; k < 4; k++) {
-          const val = grid[nIdx[k]];
-          if (Math.abs(val) <= 0.15) hasUnknown = true;
-          else if (val > 0.25) nearWall = true;
-        }
-        if (hasUnknown && !nearWall) {
+        // Zero-allocation unrolled 4-neighbor check
+        const vL = grid[idx - 1];
+        const vR = grid[idx + 1];
+        const vD = grid[idx - w];
+        const vU = grid[idx + w];
+        if (vL > 0.25 || vR > 0.25 || vD > 0.25 || vU > 0.25) continue;
+        if (
+          (vL >= -0.15 && vL <= 0.15) ||
+          (vR >= -0.15 && vR <= 0.15) ||
+          (vD >= -0.15 && vD <= 0.15) ||
+          (vU >= -0.15 && vU <= 0.15)
+        ) {
           isFrontier[idx] = 1;
         }
       }
     }
 
-    const visited = new Uint8Array(w * h);
+    const visited = this.visitedMask;
+    visited.fill(0);
     const clusters: FrontierTarget[] = [];
-    const queue: number[] = [];
+    const queue = this.bfsQueue;
 
     for (let y = 2; y < h - 2; y++) {
       for (let x = 2; x < w - 2; x++) {
