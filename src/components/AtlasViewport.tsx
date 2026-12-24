@@ -55,7 +55,7 @@ export interface ViewportOptions {
 
 export interface FollowTelemetry {
   distance: number;
-  status: 'following' | 'holding' | 'avoiding';
+  status: 'following' | 'holding' | 'backing' | 'avoiding';
   x: number;
   y: number;
 }

@@ -1,5 +1,11 @@
 import JSZip from 'jszip';
 import standaloneSimPy from '../../python/atlas_start_finish_sim.py?raw';
+import atlasWorldsPy from '../../python/atlas_worlds.py?raw';
+import atlasCharacterPy from '../../python/atlas_character.py?raw';
+import atlasCorePy from '../../python/atlas_core.py?raw';
+import atlasAppPy from '../../python/atlas_app.py?raw';
+import pythonReadmeMd from '../../python/README.md?raw';
+import pythonReqsTxt from '../../python/requirements.txt?raw';
 import {
   ATLAS_URDF,
   LIDAR_SPEC,
@@ -1162,8 +1168,44 @@ echo "  ros2 launch atlas_slam slam.launch.py use_sim_time:=false"
     {
       path: 'python/atlas_start_finish_sim.py',
       language: 'python',
-      description: 'Standalone Python Start -> Finish simulation (no ROS 2 or Gazebo required)',
+      description: 'Standalone Python CLI simulator (Start -> Finish, Explore, Follow)',
       content: standaloneSimPy,
+    },
+    {
+      path: 'python/atlas_app.py',
+      language: 'python',
+      description: 'Native Python Tkinter desktop application (no browser required)',
+      content: atlasAppPy,
+    },
+    {
+      path: 'python/atlas_core.py',
+      language: 'python',
+      description: 'Core Python robotics engine (lidar, SLAM, frontiers, A*, follow, PID)',
+      content: atlasCorePy,
+    },
+    {
+      path: 'python/atlas_character.py',
+      language: 'python',
+      description: 'Python walking character controller for Follow Room mode',
+      content: atlasCharacterPy,
+    },
+    {
+      path: 'python/atlas_worlds.py',
+      language: 'python',
+      description: 'Shared Python room definitions including clean Follow Room',
+      content: atlasWorldsPy,
+    },
+    {
+      path: 'python/requirements.txt',
+      language: 'text',
+      description: 'Zero-dependency desktop notes + optional hardware/packaging extras',
+      content: pythonReqsTxt,
+    },
+    {
+      path: 'python/README.md',
+      language: 'markdown',
+      description: 'How to run the native Python desktop app & build with PyInstaller',
+      content: pythonReadmeMd,
     },
   ];
 

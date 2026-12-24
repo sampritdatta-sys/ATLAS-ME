@@ -348,7 +348,7 @@ export function computeFollowCommand(
   desiredDistance: number,
   cfg: Nav2Config,
   sectors: SectorClearance
-): { vx: number; wz: number; distance: number; status: 'following' | 'holding' | 'avoiding' } {
+): { vx: number; wz: number; distance: number; status: 'following' | 'holding' | 'backing' | 'avoiding' } {
   const dx = targetX - robotX;
   const dy = targetY - robotY;
   const distance = Math.hypot(dx, dy);
@@ -359,10 +359,22 @@ export function computeFollowCommand(
   while (errYaw < -Math.PI) errYaw += Math.PI * 2;
 
   const holdBand = 0.08;
-  const hardStopDist = Math.max(0.45, desiredDistance * 0.62);
+  const hardStopDist = Math.max(0.55, desiredDistance * 0.68);
 
   // Rotate cleanly to keep facing the character even while stationary
   const rawWz = errYaw * 2.2;
+  if (distance < hardStopDist) {
+    const wz =
+      Math.abs(errYaw) < 0.05
+        ? 0
+        : Math.max(-cfg.maxAngularSpeed, Math.min(cfg.maxAngularSpeed, rawWz));
+    const backSpeed = -Math.min(
+      cfg.maxLinearSpeed * 0.65,
+      Math.max(0.1, (hardStopDist - distance) * 0.8)
+    );
+    return { vx: backSpeed, wz, distance, status: 'backing' };
+  }
+
   if (distance <= desiredDistance + holdBand) {
     const wz =
       Math.abs(errYaw) < 0.05
