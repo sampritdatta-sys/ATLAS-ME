@@ -1,19 +1,27 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Check,
   ChevronDown,
   ChevronUp,
   Compass,
+  Copy,
+  Cpu,
+  Download,
+  MapPin,
+  Package,
   Pause,
   Play,
+  Plus,
   Radar,
   Radio,
   RotateCcw,
+  ShieldAlert,
   Square,
-  Sliders,
+  Trash2,
 } from 'lucide-react';
 import {
   AtlasViewport,
@@ -21,29 +29,50 @@ import {
   type ViewportOptions,
 } from './components/AtlasViewport.tsx';
 import { LidarRadar, type RadarViewMode } from './components/LidarRadar.tsx';
+import { PidChart } from './components/PidChart.tsx';
 import {
-  ATLAS_URDF,
+  downloadBundleZip,
+  generateRos2BundleFiles,
+} from './export/rosBundle.ts';
+import {
   BRIDGE_TOPICS,
+  DEFAULT_NAV2_CONFIG,
   LIDAR_SPEC,
   TELEOP_DEFAULTS,
+  type Nav2Config,
 } from './sim/constants.ts';
 import { OccupancyGrid } from './sim/occupancyGrid.ts';
+import { DEFAULT_PID_CONFIG, type PidConfig } from './sim/pidController.ts';
+import {
+  planGlobalPath,
+  type NavBenchmarkEntry,
+  type Waypoint,
+} from './sim/planner.ts';
 import {
   buildTelemetrySnapshot,
   createInitialRobotState,
   resetRobotState,
   type TelemetrySnapshot,
 } from './sim/simulation.ts';
+import {
+  WORLD_LIST,
+  WORLDS,
+  type CylinderObstacle,
+  type WorldId,
+} from './sim/worlds.ts';
 
-type DockTab = 'teleop' | 'lidar' | 'topics' | 'spec';
+type DockTab = 'teleop' | 'nav' | 'pid' | 'topics' | 'bundle';
 
 function radToDeg(rad: number): number {
   return (rad * 180) / Math.PI;
 }
 
 export default function App() {
-  const robotStateRef = useRef(createInitialRobotState());
-  const occupancyGridRef = useRef(new OccupancyGrid());
+  const [worldId, setWorldId] = useState<WorldId>('atlas_world');
+  const world = WORLDS[worldId];
+
+  const robotStateRef = useRef(createInitialRobotState(world));
+  const occupancyGridRef = useRef(new OccupancyGrid(0.05, world.mapExtent));
 
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>(() =>
     buildTelemetrySnapshot(robotStateRef.current)
@@ -60,8 +89,9 @@ export default function App() {
 
   const [dockOpen, setDockOpen] = useState(true);
   const [activeTab, setActiveTab] = useState<DockTab>('teleop');
-  const [radarMode, setRadarMode] = useState<RadarViewMode>('scan');
+  const [radarMode, setRadarMode] = useState<RadarViewMode>('nav2');
 
+  // Teleop state
   const [linearSpeed, setLinearSpeed] = useState<number>(
     TELEOP_DEFAULTS.linearSpeed
   );
@@ -70,11 +100,39 @@ export default function App() {
   );
   const [activeCommand, setActiveCommand] = useState<string | null>(null);
 
+  // Nav2 & dynamic obstacles state
+  const [dynamicObstacles, setDynamicObstacles] = useState<CylinderObstacle[]>([]);
+  const [navConfig, setNavConfig] = useState<Nav2Config>(DEFAULT_NAV2_CONFIG);
+  const [navGoal, setNavGoal] = useState<Waypoint | null>(null);
+  const [navPath, setNavPath] = useState<Waypoint[]>([]);
+  const [navMessage, setNavMessage] = useState<string>(
+    'Click map or pick a waypoint to drive autonomously'
+  );
+  const [benchmarks, setBenchmarks] = useState<NavBenchmarkEntry[]>([]);
+  const navStartTimeRef = useRef<number>(0);
+
+  // ESP32 PID config & watchdog test
+  const [pidConfig, setPidConfig] = useState<PidConfig>(DEFAULT_PID_CONFIG);
+  const [watchdogTest, setWatchdogTest] = useState(false);
+
+  // Pi 5 bundle viewer state
+  const bundleFiles = useMemo(
+    () => generateRos2BundleFiles(pidConfig, navConfig),
+    [pidConfig, navConfig]
+  );
+  const [selectedFilePath, setSelectedFilePath] = useState<string>(
+    bundleFiles[0].path
+  );
+  const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
+
+  const selectedFile =
+    bundleFiles.find((f) => f.path === selectedFilePath) ?? bundleFiles[0];
+
   const linearSpeedRef = useRef(linearSpeed);
   linearSpeedRef.current = linearSpeed;
   const angularSpeedRef = useRef(angularSpeed);
   angularSpeedRef.current = angularSpeed;
-
   const pulseTimeoutRef = useRef<number | null>(null);
   const activeHoldRef = useRef<Set<string>>(new Set());
 
@@ -82,10 +140,16 @@ export default function App() {
     (vx: number, wz: number, label: string | null) => {
       robotStateRef.current.cmdVx = vx;
       robotStateRef.current.cmdWz = wz;
+      robotStateRef.current.lastCmdSimTime = robotStateRef.current.simTime;
       setActiveCommand(label);
     },
     []
   );
+
+  const cancelNav = useCallback(() => {
+    setNavGoal(null);
+    setNavPath([]);
+  }, []);
 
   const clearPulseTimer = useCallback(() => {
     if (pulseTimeoutRef.current !== null) {
@@ -95,7 +159,9 @@ export default function App() {
   }, []);
 
   const triggerPulse = useCallback(
-    (vx: number, wz: number, label: string) => {
+    (vx: number, wz: number, label: string, ms = TELEOP_DEFAULTS.pulseDuration * 1000) => {
+      cancelNav();
+      setWatchdogTest(false);
       clearPulseTimer();
       setCmdVel(vx, wz, label);
       pulseTimeoutRef.current = window.setTimeout(() => {
@@ -103,13 +169,17 @@ export default function App() {
           setCmdVel(0, 0, null);
         }
         pulseTimeoutRef.current = null;
-      }, TELEOP_DEFAULTS.pulseDuration * 1000);
+      }, ms);
     },
-    [clearPulseTimer, setCmdVel]
+    [cancelNav, clearPulseTimer, setCmdVel]
   );
 
   const applyHeldKeys = useCallback(() => {
     const keys = activeHoldRef.current;
+    if (keys.size > 0) {
+      cancelNav();
+      setWatchdogTest(false);
+    }
     let vx = 0;
     let wz = 0;
     let label: string | null = null;
@@ -130,23 +200,158 @@ export default function App() {
       label = 'right';
     }
     setCmdVel(vx, wz, label);
-  }, [setCmdVel]);
+  }, [cancelNav, setCmdVel]);
 
   const handleStop = useCallback(() => {
     clearPulseTimer();
     activeHoldRef.current.clear();
+    cancelNav();
     setCmdVel(0, 0, null);
-  }, [clearPulseTimer, setCmdVel]);
+  }, [cancelNav, clearPulseTimer, setCmdVel]);
 
   const handleReset = useCallback(() => {
     clearPulseTimer();
     activeHoldRef.current.clear();
-    resetRobotState(robotStateRef.current);
-    occupancyGridRef.current.reset();
+    cancelNav();
+    setWatchdogTest(false);
+    setDynamicObstacles([]);
+    resetRobotState(robotStateRef.current, world);
+    occupancyGridRef.current.resize(world.mapExtent, 0.05);
     occupancyGridRef.current.integrateScan(robotStateRef.current);
     setActiveCommand(null);
+    setNavMessage('Reset to spawn pose');
     setResetToken((t) => t + 1);
-  }, [clearPulseTimer]);
+  }, [cancelNav, clearPulseTimer, world]);
+
+  const handleSwitchWorld = useCallback(
+    (nextId: WorldId) => {
+      const nextWorld = WORLDS[nextId];
+      clearPulseTimer();
+      activeHoldRef.current.clear();
+      cancelNav();
+      setWatchdogTest(false);
+      setDynamicObstacles([]);
+      setBenchmarks([]);
+      setWorldId(nextId);
+      resetRobotState(robotStateRef.current, nextWorld);
+      occupancyGridRef.current.resize(nextWorld.mapExtent, 0.05);
+      occupancyGridRef.current.integrateScan(robotStateRef.current);
+      setNavMessage(`Loaded ${nextWorld.name} — click map to navigate`);
+      setResetToken((t) => t + 1);
+    },
+    [cancelNav, clearPulseTimer]
+  );
+
+  const sendNavGoal = useCallback(
+    (goal: Waypoint) => {
+      const st = robotStateRef.current;
+      setWatchdogTest(false);
+      const path = planGlobalPath(
+        st.x,
+        st.y,
+        goal.x,
+        goal.y,
+        world,
+        dynamicObstacles,
+        navConfig.inflationRadius
+      );
+      if (!path) {
+        setNavMessage('Goal blocked or too close to a wall — pick an open spot');
+        return;
+      }
+      setNavGoal(goal);
+      setNavPath(path);
+      navStartTimeRef.current = st.simTime;
+      setNavMessage(`Navigating to (${goal.x.toFixed(1)}, ${goal.y.toFixed(1)})`);
+    },
+    [world, dynamicObstacles, navConfig.inflationRadius]
+  );
+
+  const handleGoalReached = useCallback(
+    (collidedDuringNav: boolean) => {
+      if (!navGoal) return;
+      const duration = Math.max(0.1, robotStateRef.current.simTime - navStartTimeRef.current);
+      const result: NavBenchmarkEntry['result'] = collidedDuringNav
+        ? 'collision'
+        : 'reached';
+      setBenchmarks((prev) => [
+        {
+          id: prev.length + 1,
+          goalX: navGoal.x,
+          goalY: navGoal.y,
+          result,
+          durationSec: duration,
+        },
+        ...prev,
+      ]);
+      setNavMessage(
+        collidedDuringNav
+          ? `Reached (${navGoal.x.toFixed(1)}, ${navGoal.y.toFixed(1)}) with contact`
+          : `Reached (${navGoal.x.toFixed(1)}, ${navGoal.y.toFixed(1)}) in ${duration.toFixed(1)}s`
+      );
+      setNavGoal(null);
+      setNavPath([]);
+    },
+    [navGoal]
+  );
+
+  const handleNavBlocked = useCallback(() => {
+    if (!navGoal) return;
+    const st = robotStateRef.current;
+    const replanned = planGlobalPath(
+      st.x,
+      st.y,
+      navGoal.x,
+      navGoal.y,
+      world,
+      dynamicObstacles,
+      navConfig.inflationRadius
+    );
+    if (replanned) {
+      setNavPath(replanned);
+      setNavMessage('Obstacle detected — replanned global path');
+    } else {
+      setNavMessage('Path blocked — waiting or clear obstacle');
+    }
+  }, [navGoal, world, dynamicObstacles, navConfig.inflationRadius]);
+
+  const handleDropObstacleAhead = useCallback(() => {
+    const st = robotStateRef.current;
+    const dist = 0.85;
+    const ox = st.x + Math.cos(st.yaw) * dist;
+    const oy = st.y + Math.sin(st.yaw) * dist;
+    const newObs: CylinderObstacle = {
+      id: `dyn_${Date.now()}`,
+      x: ox,
+      y: oy,
+      z: 0.25,
+      radius: 0.22,
+      length: 0.5,
+      color: 0xe11d48,
+      dynamic: true,
+    };
+    setDynamicObstacles((prev) => {
+      const next = [...prev, newObs];
+      if (navGoal) {
+        const replanned = planGlobalPath(
+          st.x,
+          st.y,
+          navGoal.x,
+          navGoal.y,
+          world,
+          next,
+          navConfig.inflationRadius
+        );
+        if (replanned) {
+          setNavPath(replanned);
+          setNavMessage('Dynamic obstacle dropped — replanned around it');
+        } else {
+          setNavMessage('Dynamic obstacle blocks goal corridor');
+        }
+      }
+      return next;
+    });
+  }, [navGoal, world, navConfig.inflationRadius]);
 
   const handleClearMap = useCallback(() => {
     occupancyGridRef.current.reset();
@@ -154,7 +359,43 @@ export default function App() {
     setScanTick((t) => t + 1);
   }, []);
 
-  // Keyboard teleop matching atlas_teleop.py (i, ,, j, l) + Arrow/WASD + Space stop + H toggle dock
+  const handleExportMap = useCallback(async () => {
+    const pngBlob = await occupancyGridRef.current.exportMapPngBlob();
+    const yaml = occupancyGridRef.current.exportMapYaml('atlas_map.png');
+    if (pngBlob) {
+      const u1 = URL.createObjectURL(pngBlob);
+      const a1 = document.createElement('a');
+      a1.href = u1;
+      a1.download = 'atlas_map.png';
+      a1.click();
+      URL.revokeObjectURL(u1);
+    }
+    const yBlob = new Blob([yaml], { type: 'text/yaml' });
+    const u2 = URL.createObjectURL(yBlob);
+    const a2 = document.createElement('a');
+    a2.href = u2;
+    a2.download = 'atlas_map.yaml';
+    a2.click();
+    URL.revokeObjectURL(u2);
+    setExportStatus('Exported atlas_map.png + atlas_map.yaml');
+    window.setTimeout(() => setExportStatus(null), 2600);
+  }, []);
+
+  const handleDownloadZip = useCallback(async () => {
+    const pngBlob = await occupancyGridRef.current.exportMapPngBlob();
+    const yaml = occupancyGridRef.current.exportMapYaml('atlas_map.png');
+    await downloadBundleZip(bundleFiles, pngBlob, yaml);
+    setExportStatus('Downloaded atlas_pi5_ros2_bundle.zip');
+    window.setTimeout(() => setExportStatus(null), 3000);
+  }, [bundleFiles]);
+
+  const handleCopyFile = useCallback(async () => {
+    await navigator.clipboard.writeText(selectedFile.content);
+    setCopiedPath(selectedFile.path);
+    window.setTimeout(() => setCopiedPath(null), 1600);
+  }, [selectedFile]);
+
+  // Keyboard controls matching atlas_teleop.py (i , j l) + Arrow/WASD + Space stop + H hide dock
   useEffect(() => {
     const mapKey = (key: string): string | null => {
       switch (key) {
@@ -212,7 +453,7 @@ export default function App() {
 
     const onBlur = () => {
       activeHoldRef.current.clear();
-      setCmdVel(0, 0, null);
+      if (!navGoal) setCmdVel(0, 0, null);
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -223,13 +464,20 @@ export default function App() {
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [applyHeldKeys, clearPulseTimer, handleStop, setCmdVel]);
+  }, [applyHeldKeys, clearPulseTimer, handleStop, navGoal, setCmdVel]);
 
   const onScanUpdate = useCallback(() => {
     setScanTick((t) => t + 1);
   }, []);
 
   const viewportOptions: ViewportOptions = {
+    world,
+    dynamicObstacles,
+    navPath,
+    navGoal,
+    navConfig,
+    pidConfig,
+    watchdogTest,
     paused,
     showLidarRays,
     showLidarPoints,
@@ -240,6 +488,8 @@ export default function App() {
   };
 
   const holdStart = (action: string, vx: number, wz: number) => () => {
+    cancelNav();
+    setWatchdogTest(false);
     clearPulseTimer();
     activeHoldRef.current.add(action);
     setCmdVel(vx, wz, action);
@@ -252,6 +502,8 @@ export default function App() {
     }
   };
 
+  const reachedCount = benchmarks.filter((b) => b.result === 'reached').length;
+
   return (
     <div className="relative w-full h-full overflow-hidden bg-slate-950">
       <AtlasViewport
@@ -260,19 +512,30 @@ export default function App() {
         options={viewportOptions}
         onTelemetry={setTelemetry}
         onScanUpdate={onScanUpdate}
+        onGoalReached={handleGoalReached}
+        onNavBlocked={handleNavBlocked}
       />
 
-      {/* Minimal Top-Left Header Badge */}
-      <div className="pointer-events-auto fixed top-4 left-4 z-20 flex items-center gap-3 rounded-xl border border-slate-700/80 bg-slate-900/90 px-3.5 py-2 shadow-lg">
+      {/* Top-Left Title + World Selector */}
+      <div className="pointer-events-auto fixed top-4 left-4 z-20 flex flex-wrap items-center gap-3 rounded-xl border border-slate-700/80 bg-slate-900/92 px-3.5 py-2 shadow-lg">
         <div className="flex flex-col">
           <div className="flex items-center gap-2">
             <span className="h-2.5 w-2.5 rounded-sm bg-blue-500" />
             <h1 className="text-sm font-semibold tracking-tight text-slate-100">
-              ATLAS Simulation
+              ATLAS Software Suite
             </h1>
-            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-300 font-mono-num">
-              atlas_world
-            </span>
+            <select
+              aria-label="Select world"
+              value={worldId}
+              onChange={(e) => handleSwitchWorld(e.target.value as WorldId)}
+              className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[11px] font-medium text-slate-200 cursor-pointer"
+            >
+              {WORLD_LIST.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.name}
+                </option>
+              ))}
+            </select>
           </div>
           <div className="mt-0.5 flex items-center gap-3 text-[11px] text-slate-400 font-mono-num">
             <span>t={telemetry.simTime.toFixed(1)}s</span>
@@ -280,6 +543,9 @@ export default function App() {
               x={telemetry.x.toFixed(2)} y={telemetry.y.toFixed(2)} m
             </span>
             <span>yaw={radToDeg(telemetry.yaw).toFixed(0)}°</span>
+            {telemetry.watchdogTripped && (
+              <span className="text-rose-400 font-semibold">WATCHDOG</span>
+            )}
             {telemetry.colliding && (
               <span className="text-amber-400 font-semibold">CONTACT</span>
             )}
@@ -288,7 +554,7 @@ export default function App() {
       </div>
 
       {/* Collapsible Unified Bottom Control Dock */}
-      <div className="pointer-events-none fixed bottom-4 left-1/2 z-20 flex w-[min(900px,95vw)] -translate-x-1/2 flex-col items-center">
+      <div className="pointer-events-none fixed bottom-4 left-1/2 z-20 flex w-[min(960px,96vw)] -translate-x-1/2 flex-col items-center">
         <button
           type="button"
           onClick={() => setDockOpen((prev) => !prev)}
@@ -308,16 +574,17 @@ export default function App() {
         </button>
 
         {dockOpen && (
-          <div className="pointer-events-auto w-full rounded-2xl border border-slate-700/80 bg-slate-900/92 shadow-2xl overflow-hidden">
+          <div className="pointer-events-auto w-full rounded-2xl border border-slate-700/80 bg-slate-900/94 shadow-2xl overflow-hidden">
             {/* Tab Bar */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3 py-2">
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1">
                 {(
                   [
                     { id: 'teleop', label: 'Teleop', icon: Compass },
-                    { id: 'lidar', label: 'Lidar / SLAM', icon: Radar },
+                    { id: 'nav', label: 'SLAM & Nav2', icon: Radar },
+                    { id: 'pid', label: 'ESP32 PID', icon: Cpu },
                     { id: 'topics', label: 'Topics', icon: Radio },
-                    { id: 'spec', label: 'URDF Spec', icon: Sliders },
+                    { id: 'bundle', label: 'Pi 5 Bundle', icon: Package },
                   ] as const
                 ).map((tab) => {
                   const Icon = tab.icon;
@@ -369,11 +636,11 @@ export default function App() {
               </div>
             </div>
 
-            {/* Panel Content */}
-            <div className="px-4 py-3">
+            {/* Content Panels */}
+            <div className="px-4 py-3 max-h-[290px] overflow-y-auto">
+              {/* TAB 1: TELEOP */}
               {activeTab === 'teleop' && (
                 <div className="flex flex-wrap items-center justify-between gap-4">
-                  {/* D-Pad matching atlas_teleop.py keys */}
                   <div className="flex items-center gap-3">
                     <div className="grid grid-cols-3 gap-1.5">
                       <div />
@@ -383,7 +650,6 @@ export default function App() {
                         onPointerUp={holdEnd('fwd')}
                         onPointerLeave={holdEnd('fwd')}
                         onClick={() => triggerPulse(linearSpeed, 0, 'fwd')}
-                        title="Forward (i / W / Up)"
                         className={`flex h-9 w-10 items-center justify-center rounded-lg border text-xs font-semibold cursor-pointer ${
                           activeCommand === 'fwd'
                             ? 'border-blue-400 bg-blue-600 text-white'
@@ -399,7 +665,6 @@ export default function App() {
                         onPointerUp={holdEnd('left')}
                         onPointerLeave={holdEnd('left')}
                         onClick={() => triggerPulse(0, angularSpeed, 'left')}
-                        title="Turn Left (j / A / Left)"
                         className={`flex h-9 w-10 items-center justify-center rounded-lg border text-xs font-semibold cursor-pointer ${
                           activeCommand === 'left'
                             ? 'border-blue-400 bg-blue-600 text-white'
@@ -411,7 +676,6 @@ export default function App() {
                       <button
                         type="button"
                         onClick={handleStop}
-                        title="Stop (Space / k)"
                         className="flex h-9 w-10 items-center justify-center rounded-lg border border-rose-700/70 bg-rose-950/70 text-rose-300 hover:bg-rose-900/80 cursor-pointer"
                       >
                         <Square className="h-3.5 w-3.5 fill-current" />
@@ -422,7 +686,6 @@ export default function App() {
                         onPointerUp={holdEnd('right')}
                         onPointerLeave={holdEnd('right')}
                         onClick={() => triggerPulse(0, -angularSpeed, 'right')}
-                        title="Turn Right (l / D / Right)"
                         className={`flex h-9 w-10 items-center justify-center rounded-lg border text-xs font-semibold cursor-pointer ${
                           activeCommand === 'right'
                             ? 'border-blue-400 bg-blue-600 text-white'
@@ -438,7 +701,6 @@ export default function App() {
                         onPointerUp={holdEnd('back')}
                         onPointerLeave={holdEnd('back')}
                         onClick={() => triggerPulse(-linearSpeed, 0, 'back')}
-                        title="Backward (, / S / Down)"
                         className={`flex h-9 w-10 items-center justify-center rounded-lg border text-xs font-semibold cursor-pointer ${
                           activeCommand === 'back'
                             ? 'border-blue-400 bg-blue-600 text-white'
@@ -451,22 +713,18 @@ export default function App() {
                     </div>
 
                     <div className="text-[11px] text-slate-400 leading-relaxed">
-                      <div className="font-semibold text-slate-200 mb-0.5">
+                      <div className="font-semibold text-slate-200">
                         /cmd_vel (keys: i , j l)
                       </div>
                       <div className="font-mono-num text-slate-300">
-                        lin.x: {telemetry.vx.toFixed(2)} m/s
+                        lin.x: {telemetry.vx.toFixed(2)} m/s · ang.z: {telemetry.wz.toFixed(2)} rad/s
                       </div>
-                      <div className="font-mono-num text-slate-300">
-                        ang.z: {telemetry.wz.toFixed(2)} rad/s
-                      </div>
-                      <div className="mt-0.5 text-[10px] text-slate-500">
-                        Arrows or WASD also drive · Space stops
+                      <div className="text-[10px] text-slate-500">
+                        Arrows or WASD drive · Space stops · H toggles dock
                       </div>
                     </div>
                   </div>
 
-                  {/* Speed Sliders */}
                   <div className="flex flex-col gap-2 min-w-[180px]">
                     <label className="flex flex-col gap-1 text-[11px] text-slate-300">
                       <div className="flex justify-between">
@@ -478,7 +736,7 @@ export default function App() {
                       <input
                         type="range"
                         min={0.05}
-                        max={0.6}
+                        max={0.5}
                         step={0.05}
                         value={linearSpeed}
                         onChange={(e) => setLinearSpeed(parseFloat(e.target.value))}
@@ -495,7 +753,7 @@ export default function App() {
                       <input
                         type="range"
                         min={0.2}
-                        max={1.5}
+                        max={1.4}
                         step={0.1}
                         value={angularSpeed}
                         onChange={(e) => setAngularSpeed(parseFloat(e.target.value))}
@@ -504,11 +762,7 @@ export default function App() {
                     </label>
                   </div>
 
-                  {/* Camera Mode & Quick Overlays */}
                   <div className="flex flex-col gap-2">
-                    <div className="text-[11px] font-medium text-slate-400">
-                      Camera Mode
-                    </div>
                     <div className="flex items-center gap-1">
                       {(['orbit', 'follow', 'top'] as const).map((mode) => (
                         <button
@@ -525,7 +779,7 @@ export default function App() {
                         </button>
                       ))}
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       {[
                         { label: 'Rays', val: showLidarRays, set: setShowLidarRays },
                         { label: 'Points', val: showLidarPoints, set: setShowLidarPoints },
@@ -550,106 +804,264 @@ export default function App() {
                 </div>
               )}
 
-              {activeTab === 'lidar' && (
-                <div className="flex flex-wrap items-center gap-5">
-                  <div className="w-[168px] shrink-0">
+              {/* TAB 2: SLAM & NAV2 */}
+              {activeTab === 'nav' && (
+                <div className="flex flex-wrap items-start gap-4">
+                  <div className="w-[172px] shrink-0 flex flex-col gap-1.5">
                     <LidarRadar
                       robotStateRef={robotStateRef}
                       occupancyGridRef={occupancyGridRef}
+                      world={world}
+                      dynamicObstacles={dynamicObstacles}
+                      navPath={navPath}
+                      navGoal={navGoal}
                       mode={radarMode}
                       scanTick={scanTick}
+                      onSelectGoal={sendNavGoal}
                     />
+                    <div className="flex gap-1">
+                      {(
+                        [
+                          { id: 'scan', label: 'Scan' },
+                          { id: 'slam', label: 'SLAM' },
+                          { id: 'nav2', label: 'Nav2' },
+                        ] as const
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setRadarMode(m.id)}
+                          className={`flex-1 rounded py-1 text-[10px] font-medium cursor-pointer ${
+                            radarMode === m.id
+                              ? 'bg-blue-600 text-white'
+                              : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                  <div className="flex-1 min-w-[220px] flex flex-col gap-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setRadarMode('scan')}
-                        className={`rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer ${
-                          radarMode === 'scan'
-                            ? 'bg-blue-600 text-white'
-                            : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                        }`}
-                      >
-                        /scan Polar (360°)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setRadarMode('slam')}
-                        className={`rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer ${
-                          radarMode === 'slam'
-                            ? 'bg-blue-600 text-white'
-                            : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                        }`}
-                      >
-                        5 cm SLAM Map
-                      </button>
-                      {radarMode === 'slam' && (
+
+                  <div className="flex-1 min-w-[260px] flex flex-col gap-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-sky-300">
+                        {navMessage}
+                      </span>
+                      <span className="text-[11px] font-mono-num text-slate-400">
+                        Benchmark: {reachedCount}/{benchmarks.length} (goal: 20)
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {world.sampleGoals.map((g) => (
+                        <button
+                          key={g.label}
+                          type="button"
+                          onClick={() => sendNavGoal({ x: g.x, y: g.y })}
+                          className="flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-700 cursor-pointer"
+                        >
+                          <MapPin className="h-3 w-3 text-amber-400" />
+                          {g.label}
+                        </button>
+                      ))}
+                      {navGoal && (
                         <button
                           type="button"
-                          onClick={handleClearMap}
-                          className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700 cursor-pointer"
+                          onClick={cancelNav}
+                          className="rounded-md border border-rose-700 bg-rose-950/70 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-900 cursor-pointer"
                         >
-                          Clear Map
+                          Cancel Goal
                         </button>
                       )}
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                      <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-2">
-                        <div className="text-[10px] text-slate-400">Rays</div>
-                        <div className="font-mono-num font-semibold text-slate-100">
-                          {telemetry.validRays}/{LIDAR_SPEC.samples}
-                        </div>
-                      </div>
-                      <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-2">
-                        <div className="text-[10px] text-slate-400">Min Range</div>
-                        <div className="font-mono-num font-semibold text-rose-300">
-                          {telemetry.minRange.toFixed(2)} m
-                        </div>
-                      </div>
-                      <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-2">
-                        <div className="text-[10px] text-slate-400">Max Hit</div>
-                        <div className="font-mono-num font-semibold text-sky-300">
-                          {telemetry.maxValidRange.toFixed(2)} m
-                        </div>
-                      </div>
-                      <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-2">
-                        <div className="text-[10px] text-slate-400">Scan Rate</div>
-                        <div className="font-mono-num font-semibold text-emerald-300">
-                          {LIDAR_SPEC.updateRateHz} Hz (#{telemetry.scanCount})
-                        </div>
-                      </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleDropObstacleAhead}
+                        className="flex items-center gap-1 rounded-md border border-rose-700/70 bg-rose-950/60 px-2.5 py-1 text-[11px] text-rose-200 hover:bg-rose-900/70 cursor-pointer"
+                      >
+                        <Plus className="h-3 w-3" />
+                        Drop Obstacle Ahead
+                      </button>
+                      {dynamicObstacles.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setDynamicObstacles([])}
+                          className="flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-700 cursor-pointer"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          Clear ({dynamicObstacles.length})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleClearMap}
+                        className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-700 cursor-pointer"
+                      >
+                        Reset Map
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleExportMap}
+                        className="flex items-center gap-1 rounded-md border border-emerald-700/70 bg-emerald-950/60 px-2.5 py-1 text-[11px] text-emerald-300 hover:bg-emerald-900/70 cursor-pointer"
+                      >
+                        <Download className="h-3 w-3" />
+                        Export Map PNG + YAML
+                      </button>
                     </div>
 
-                    <div className="flex flex-wrap gap-2 text-[11px] text-slate-400">
-                      <span>Range: {LIDAR_SPEC.minRange}–{LIDAR_SPEC.maxRange} m</span>
-                      <span>·</span>
-                      <span>Resolution: {LIDAR_SPEC.resolution} m</span>
-                      <span>·</span>
-                      <span>Frame: lidar_link (z = {ATLAS_URDF.lidarOffsetZ} m)</span>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-0.5 text-[11px]">
+                      <label className="flex flex-col gap-0.5 text-slate-300">
+                        <div className="flex justify-between">
+                          <span>Nav2 Max Speed</span>
+                          <span className="font-mono-num text-sky-300">
+                            {navConfig.maxLinearSpeed.toFixed(2)} m/s
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.1}
+                          max={0.45}
+                          step={0.05}
+                          value={navConfig.maxLinearSpeed}
+                          onChange={(e) =>
+                            setNavConfig((c) => ({
+                              ...c,
+                              maxLinearSpeed: parseFloat(e.target.value),
+                            }))
+                          }
+                          className="accent-blue-500 cursor-pointer"
+                        />
+                      </label>
+                      <label className="flex flex-col gap-0.5 text-slate-300">
+                        <div className="flex justify-between">
+                          <span>Inflation Radius</span>
+                          <span className="font-mono-num text-sky-300">
+                            {navConfig.inflationRadius.toFixed(2)} m
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.16}
+                          max={0.45}
+                          step={0.02}
+                          value={navConfig.inflationRadius}
+                          onChange={(e) =>
+                            setNavConfig((c) => ({
+                              ...c,
+                              inflationRadius: parseFloat(e.target.value),
+                            }))
+                          }
+                          className="accent-blue-500 cursor-pointer"
+                        />
+                      </label>
+                      <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1.5 font-mono-num text-slate-300">
+                        <div className="text-[10px] text-slate-500">Map Explored</div>
+                        {(occupancyGridRef.current.exploredRatio() * 100).toFixed(0)}% · 5 cm cells
+                      </div>
                     </div>
                   </div>
                 </div>
               )}
 
+              {/* TAB 3: ESP32 PID */}
+              {activeTab === 'pid' && (
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-center">
+                  <div className="md:col-span-5 flex flex-col gap-2">
+                    <PidChart history={telemetry.pidHistory} />
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num">
+                      <span className="text-sky-300">L PWM: {telemetry.leftPwm}</span>
+                      <span className="text-emerald-300">R PWM: {telemetry.rightPwm}</span>
+                      <span className="text-slate-400">
+                        Ticks: {telemetry.leftTicks} / {telemetry.rightTicks}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="md:col-span-7 flex flex-col gap-2.5">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-[11px]">
+                      {(
+                        [
+                          { key: 'kp', label: 'Kp', min: 0.2, max: 6, step: 0.1 },
+                          { key: 'ki', label: 'Ki', min: 0, max: 8, step: 0.1 },
+                          { key: 'kd', label: 'Kd', min: 0, max: 0.5, step: 0.02 },
+                          { key: 'gearRatio', label: 'Gear Ratio', min: 10, max: 100, step: 5 },
+                          { key: 'encoderPpr', label: 'Encoder PPR', min: 7, max: 32, step: 1 },
+                          { key: 'watchdogMs', label: 'Watchdog (ms)', min: 200, max: 1500, step: 50 },
+                        ] as const
+                      ).map((field) => (
+                        <label key={field.key} className="flex flex-col gap-0.5 text-slate-300">
+                          <div className="flex justify-between">
+                            <span>{field.label}</span>
+                            <span className="font-mono-num text-sky-300">
+                              {pidConfig[field.key]}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={field.min}
+                            max={field.max}
+                            step={field.step}
+                            value={pidConfig[field.key]}
+                            onChange={(e) =>
+                              setPidConfig((prev) => ({
+                                ...prev,
+                                [field.key]: parseFloat(e.target.value),
+                              }))
+                            }
+                            className="accent-blue-500 cursor-pointer"
+                          />
+                        </label>
+                      ))}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => triggerPulse(0.25, 0, 'fwd', 1200)}
+                        className="rounded-md bg-blue-600 px-3 py-1 text-xs font-medium text-white hover:bg-blue-500 cursor-pointer"
+                      >
+                        Run Step Test (0.25 m/s)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setWatchdogTest((w) => !w)}
+                        className={`flex items-center gap-1 rounded-md border px-3 py-1 text-xs font-medium cursor-pointer ${
+                          watchdogTest
+                            ? 'border-rose-500 bg-rose-700 text-white'
+                            : 'border-rose-700/70 bg-rose-950/60 text-rose-300 hover:bg-rose-900/70'
+                        }`}
+                      >
+                        <ShieldAlert className="h-3.5 w-3.5" />
+                        {watchdogTest ? 'Watchdog Tripped (Resume)' : 'Kill /cmd_vel (Test Watchdog)'}
+                      </button>
+                      <span className="text-[11px] text-slate-400">
+                        {pidConfig.encoderPpr * pidConfig.gearRatio * 4} ticks/wheel rev
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 4: TOPICS */}
               {activeTab === 'topics' && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
                   {BRIDGE_TOPICS.map((item) => {
                     let liveValue = '';
-                    if (item.topic === '/clock') {
-                      liveValue = `sec=${telemetry.simTime.toFixed(2)}`;
-                    } else if (item.topic === '/cmd_vel') {
+                    if (item.topic === '/clock') liveValue = `sec=${telemetry.simTime.toFixed(2)}`;
+                    else if (item.topic === '/cmd_vel')
                       liveValue = `v=${telemetry.cmdVx.toFixed(2)} w=${telemetry.cmdWz.toFixed(2)}`;
-                    } else if (item.topic === '/odom') {
+                    else if (item.topic === '/odom')
                       liveValue = `(${telemetry.x.toFixed(2)}, ${telemetry.y.toFixed(2)}, ${radToDeg(telemetry.yaw).toFixed(0)}°)`;
-                    } else if (item.topic === '/tf') {
-                      liveValue = 'odom → base_link → lidar_link';
-                    } else if (item.topic === '/joint_states') {
-                      liveValue = `L=${telemetry.leftWheelAngle.toFixed(1)} R=${telemetry.rightWheelAngle.toFixed(1)} rad`;
-                    } else if (item.topic === '/scan') {
-                      liveValue = `${telemetry.validRays} pts, min=${telemetry.minRange.toFixed(2)}m`;
-                    }
+                    else if (item.topic === '/imu')
+                      liveValue = `gz=${telemetry.imuAngVelZ.toFixed(2)} ax=${telemetry.imuAccelX.toFixed(2)}`;
+                    else if (item.topic === '/tf') liveValue = 'map→odom→base_link→laser';
+                    else if (item.topic === '/joint_states')
+                      liveValue = `L=${telemetry.leftWheelAngle.toFixed(1)} R=${telemetry.rightWheelAngle.toFixed(1)}`;
+                    else if (item.topic === '/scan')
+                      liveValue = `${telemetry.validRays}/${LIDAR_SPEC.samples} pts, min=${telemetry.minRange.toFixed(2)}m`;
 
                     return (
                       <div
@@ -682,54 +1094,74 @@ export default function App() {
                 </div>
               )}
 
-              {activeTab === 'spec' && (
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-2">
-                    <div className="text-[10px] text-slate-400">Body (L×W×H)</div>
-                    <div className="font-mono-num text-slate-100 mt-0.5">
-                      {ATLAS_URDF.bodyX} × {ATLAS_URDF.bodyY} × {ATLAS_URDF.bodyZ} m
+              {/* TAB 5: RASPBERRY PI 5 ROS 2 BUNDLE */}
+              {activeTab === 'bundle' && (
+                <div className="flex flex-col gap-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs text-slate-300">
+                      Complete Ubuntu 24.04 / ROS 2 Jazzy workspace + ESP32 Arduino sketch synced with your live PID &amp; Nav2 settings.
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {exportStatus && (
+                        <span className="text-[11px] text-emerald-400">
+                          {exportStatus}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleDownloadZip}
+                        className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        Download Pi 5 Bundle (.zip)
+                      </button>
                     </div>
                   </div>
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-2">
-                    <div className="text-[10px] text-slate-400">Drive Wheels</div>
-                    <div className="font-mono-num text-slate-100 mt-0.5">
-                      r={ATLAS_URDF.wheelR} m · gap={ATLAS_URDF.wheelSeparation} m
+
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
+                    <div className="md:col-span-5 max-h-[195px] overflow-y-auto rounded-lg border border-slate-800 bg-slate-950/90 p-1.5 flex flex-col gap-0.5">
+                      {bundleFiles.map((f) => (
+                        <button
+                          key={f.path}
+                          type="button"
+                          onClick={() => setSelectedFilePath(f.path)}
+                          className={`text-left rounded px-2 py-1 text-[11px] font-mono-num truncate cursor-pointer ${
+                            f.path === selectedFile.path
+                              ? 'bg-blue-600 text-white'
+                              : 'text-slate-300 hover:bg-slate-800'
+                          }`}
+                        >
+                          {f.path}
+                        </button>
+                      ))}
                     </div>
-                  </div>
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-2">
-                    <div className="text-[10px] text-slate-400">Casters (Front/Back)</div>
-                    <div className="font-mono-num text-slate-100 mt-0.5">
-                      r={ATLAS_URDF.casterR} m · x=±{ATLAS_URDF.casterX} m
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-2">
-                    <div className="text-[10px] text-slate-400">Lidar Mount</div>
-                    <div className="font-mono-num text-slate-100 mt-0.5">
-                      z=+{ATLAS_URDF.lidarOffsetZ} m · {LIDAR_SPEC.samples} pts
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-2">
-                    <div className="text-[10px] text-slate-400">Arena Walls</div>
-                    <div className="font-mono-num text-slate-100 mt-0.5">
-                      6.1 × 6.1 × 0.5 m
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-2">
-                    <div className="text-[10px] text-slate-400">Box Obstacle</div>
-                    <div className="font-mono-num text-slate-100 mt-0.5">
-                      (1.2, 0.8) · 0.5³ m
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-2">
-                    <div className="text-[10px] text-slate-400">Cylinder Obstacle</div>
-                    <div className="font-mono-num text-slate-100 mt-0.5">
-                      (-1.0, -1.0) · r=0.25 m
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-2">
-                    <div className="text-[10px] text-slate-400">DiffDrive / Odom</div>
-                    <div className="font-mono-num text-slate-100 mt-0.5">
-                      {ATLAS_URDF.odomPublishHz} Hz · #{telemetry.odomCount}
+
+                    <div className="md:col-span-7 flex flex-col rounded-lg border border-slate-800 bg-slate-950/90 overflow-hidden">
+                      <div className="flex items-center justify-between border-b border-slate-800 px-2.5 py-1.5">
+                        <span className="text-[10px] text-slate-400 truncate">
+                          {selectedFile.description}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleCopyFile}
+                          className="flex items-center gap-1 rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-200 hover:bg-slate-700 cursor-pointer shrink-0"
+                        >
+                          {copiedPath === selectedFile.path ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-400" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              Copy
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <pre className="max-h-[160px] overflow-auto p-2.5 text-[10px] leading-relaxed text-slate-200 font-mono-num">
+                        {selectedFile.content || '# empty resource marker file'}
+                      </pre>
                     </div>
                   </div>
                 </div>

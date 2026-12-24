@@ -4,22 +4,34 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   ATLAS_URDF,
-  BOX_OBSTACLES,
-  CYLINDER_OBSTACLES,
   LIDAR_SPEC,
-  WORLD_SPEC,
+  type Nav2Config,
 } from '../sim/constants.ts';
 import type { OccupancyGrid } from '../sim/occupancyGrid.ts';
+import type { PidConfig } from '../sim/pidController.ts';
+import {
+  computeNavCommand,
+  type Waypoint,
+} from '../sim/planner.ts';
 import {
   buildTelemetrySnapshot,
+  getMinFrontScanRange,
   stepSimulation,
   type RobotState,
   type TelemetrySnapshot,
 } from '../sim/simulation.ts';
+import type { CylinderObstacle, WorldDefinition } from '../sim/worlds.ts';
 
 export type CameraMode = 'orbit' | 'follow' | 'top';
 
 export interface ViewportOptions {
+  world: WorldDefinition;
+  dynamicObstacles: CylinderObstacle[];
+  navPath: Waypoint[];
+  navGoal: Waypoint | null;
+  navConfig: Nav2Config;
+  pidConfig: PidConfig;
+  watchdogTest: boolean;
   paused: boolean;
   showLidarRays: boolean;
   showLidarPoints: boolean;
@@ -35,9 +47,11 @@ interface AtlasViewportProps {
   options: ViewportOptions;
   onTelemetry: (snap: TelemetrySnapshot) => void;
   onScanUpdate: () => void;
+  onGoalReached: (collidedDuringNav: boolean) => void;
+  onNavBlocked: () => void;
 }
 
-const MAX_TRAIL_POINTS = 600;
+const MAX_TRAIL_POINTS = 700;
 
 function detectSoftwareGl(): boolean {
   const probe = document.createElement('canvas');
@@ -50,7 +64,10 @@ function detectSoftwareGl(): boolean {
   return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
 }
 
-function createGroundTexture(maxAnisotropy: number): THREE.CanvasTexture {
+function createGroundTexture(
+  maxAnisotropy: number,
+  groundSize: number
+): THREE.CanvasTexture {
   const size = 512;
   const canvas = document.createElement('canvas');
   canvas.width = size;
@@ -60,8 +77,7 @@ function createGroundTexture(maxAnisotropy: number): THREE.CanvasTexture {
   ctx.fillStyle = '#c8ced6';
   ctx.fillRect(0, 0, size, size);
 
-  // Subtle concrete grain
-  for (let i = 0; i < 3200; i++) {
+  for (let i = 0; i < 3000; i++) {
     const x = (i * 73) % size;
     const y = (i * 197 + Math.floor(i / 8) * 13) % size;
     const shade = 192 + ((i * 29) % 18);
@@ -69,8 +85,7 @@ function createGroundTexture(maxAnisotropy: number): THREE.CanvasTexture {
     ctx.fillRect(x, y, 2, 2);
   }
 
-  // Minor grid (0.25m when repeated 20x over 20m -> 4 cells per tile)
-  ctx.strokeStyle = 'rgba(71, 85, 105, 0.22)';
+  ctx.strokeStyle = 'rgba(71, 85, 105, 0.2)';
   ctx.lineWidth = 2;
   for (let i = 0; i <= 4; i++) {
     const p = (i * size) / 4;
@@ -84,15 +99,14 @@ function createGroundTexture(maxAnisotropy: number): THREE.CanvasTexture {
     ctx.stroke();
   }
 
-  // Major 1m border
-  ctx.strokeStyle = 'rgba(51, 65, 85, 0.45)';
+  ctx.strokeStyle = 'rgba(51, 65, 85, 0.42)';
   ctx.lineWidth = 4;
   ctx.strokeRect(0, 0, size, size);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(WORLD_SPEC.groundSize, WORLD_SPEC.groundSize);
+  tex.repeat.set(groundSize, groundSize);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = maxAnisotropy;
   return tex;
@@ -108,7 +122,7 @@ function createWallTexture(maxAnisotropy: number): THREE.CanvasTexture {
   ctx.fillStyle = '#dde2e8';
   ctx.fillRect(0, 0, size, size);
 
-  ctx.strokeStyle = 'rgba(100, 116, 139, 0.25)';
+  ctx.strokeStyle = 'rgba(100, 116, 139, 0.24)';
   ctx.lineWidth = 2;
   for (let y = 0; y <= size; y += 64) {
     ctx.beginPath();
@@ -116,7 +130,7 @@ function createWallTexture(maxAnisotropy: number): THREE.CanvasTexture {
     ctx.lineTo(size, y);
     ctx.stroke();
   }
-  ctx.fillStyle = 'rgba(30, 41, 59, 0.12)';
+  ctx.fillStyle = 'rgba(30, 41, 59, 0.14)';
   ctx.fillRect(0, size - 22, size, 22);
 
   const tex = new THREE.CanvasTexture(canvas);
@@ -130,23 +144,25 @@ function createWallTexture(maxAnisotropy: number): THREE.CanvasTexture {
 
 function buildAxesGroup(length: number, thickness: number): THREE.Group {
   const group = new THREE.Group();
-  const xMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
-  const yMat = new THREE.MeshBasicMaterial({ color: 0x22c55e });
-  const zMat = new THREE.MeshBasicMaterial({ color: 0x3b82f6 });
-
-  const xGeo = new THREE.CylinderGeometry(thickness, thickness, length, 8);
-  const xMesh = new THREE.Mesh(xGeo, xMat);
+  const xMesh = new THREE.Mesh(
+    new THREE.CylinderGeometry(thickness, thickness, length, 8),
+    new THREE.MeshBasicMaterial({ color: 0xef4444 })
+  );
   xMesh.rotation.z = -Math.PI / 2;
   xMesh.position.x = length / 2;
   group.add(xMesh);
 
-  const yGeo = new THREE.CylinderGeometry(thickness, thickness, length, 8);
-  const yMesh = new THREE.Mesh(yGeo, yMat);
+  const yMesh = new THREE.Mesh(
+    new THREE.CylinderGeometry(thickness, thickness, length, 8),
+    new THREE.MeshBasicMaterial({ color: 0x22c55e })
+  );
   yMesh.position.y = length / 2;
   group.add(yMesh);
 
-  const zGeo = new THREE.CylinderGeometry(thickness, thickness, length, 8);
-  const zMesh = new THREE.Mesh(zGeo, zMat);
+  const zMesh = new THREE.Mesh(
+    new THREE.CylinderGeometry(thickness, thickness, length, 8),
+    new THREE.MeshBasicMaterial({ color: 0x3b82f6 })
+  );
   zMesh.rotation.x = Math.PI / 2;
   zMesh.position.z = length / 2;
   group.add(zMesh);
@@ -211,7 +227,6 @@ function buildAtlasRobot(): {
     metalness: 0.9,
   });
 
-  // Primary chassis body (exact URDF dimensions: 0.26 x 0.18 x 0.05 at z=0.03)
   const chassis = new THREE.Mesh(
     new THREE.BoxGeometry(ATLAS_URDF.bodyX, ATLAS_URDF.bodyY, ATLAS_URDF.bodyZ),
     bodyMat
@@ -221,46 +236,30 @@ function buildAtlasRobot(): {
   chassis.receiveShadow = true;
   root.add(chassis);
 
-  // Subtle upper mounting deck plate
   const upperDeck = new THREE.Mesh(
     new THREE.BoxGeometry(ATLAS_URDF.bodyX * 0.9, ATLAS_URDF.bodyY * 0.88, 0.008),
     deckMat
   );
-  upperDeck.position.set(
-    0,
-    0,
-    ATLAS_URDF.bodyOffsetZ + ATLAS_URDF.bodyZ * 0.5 + 0.004
-  );
+  upperDeck.position.set(0, 0, ATLAS_URDF.bodyOffsetZ + ATLAS_URDF.bodyZ * 0.5 + 0.004);
   upperDeck.castShadow = true;
   root.add(upperDeck);
 
-  // Forward heading bumper strip (+X is forward in ROS)
   const frontStrip = new THREE.Mesh(
     new THREE.BoxGeometry(0.012, ATLAS_URDF.bodyY * 0.68, 0.014),
     accentMat
   );
-  frontStrip.position.set(
-    ATLAS_URDF.bodyX * 0.5 + 0.002,
-    0,
-    ATLAS_URDF.bodyOffsetZ + 0.006
-  );
+  frontStrip.position.set(ATLAS_URDF.bodyX * 0.5 + 0.002, 0, ATLAS_URDF.bodyOffsetZ + 0.006);
   root.add(frontStrip);
 
-  // Side bevel trim bars
   for (const side of [-1, 1]) {
     const rail = new THREE.Mesh(
       new THREE.BoxGeometry(ATLAS_URDF.bodyX * 0.72, 0.008, 0.012),
       metalMat
     );
-    rail.position.set(
-      0,
-      side * (ATLAS_URDF.bodyY * 0.5 + 0.001),
-      ATLAS_URDF.bodyOffsetZ + 0.012
-    );
+    rail.position.set(0, side * (ATLAS_URDF.bodyY * 0.5 + 0.001), ATLAS_URDF.bodyOffsetZ + 0.012);
     root.add(rail);
   }
 
-  // Stand-off pillars supporting lidar deck
   const lidarDeckZ = ATLAS_URDF.lidarOffsetZ - ATLAS_URDF.lidarLength * 0.5;
   const pillarBottomZ = ATLAS_URDF.bodyOffsetZ + ATLAS_URDF.bodyZ * 0.5 + 0.008;
   const pillarH = Math.max(0.01, lidarDeckZ - pillarBottomZ);
@@ -275,26 +274,18 @@ function buildAtlasRobot(): {
     }
   }
 
-  // Lidar mounting plate
   const lidarPlate = new THREE.Mesh(
-    new THREE.BoxGeometry(0.10, 0.10, 0.006),
+    new THREE.BoxGeometry(0.1, 0.1, 0.006),
     deckMat
   );
   lidarPlate.position.set(0, 0, lidarDeckZ - 0.003);
   root.add(lidarPlate);
 
-  // Drive wheels (axis along ROS Y)
   const buildWheel = (yPos: number) => {
     const wheelGroup = new THREE.Group();
     wheelGroup.position.set(0, yPos, 0);
-
     const tire = new THREE.Mesh(
-      new THREE.CylinderGeometry(
-        ATLAS_URDF.wheelR,
-        ATLAS_URDF.wheelR,
-        ATLAS_URDF.wheelW,
-        24
-      ),
+      new THREE.CylinderGeometry(ATLAS_URDF.wheelR, ATLAS_URDF.wheelR, ATLAS_URDF.wheelW, 24),
       tireMat
     );
     tire.castShadow = true;
@@ -302,27 +293,16 @@ function buildAtlasRobot(): {
     wheelGroup.add(tire);
 
     const hub = new THREE.Mesh(
-      new THREE.CylinderGeometry(
-        ATLAS_URDF.wheelR * 0.58,
-        ATLAS_URDF.wheelR * 0.58,
-        ATLAS_URDF.wheelW + 0.003,
-        16
-      ),
+      new THREE.CylinderGeometry(ATLAS_URDF.wheelR * 0.58, ATLAS_URDF.wheelR * 0.58, ATLAS_URDF.wheelW + 0.003, 16),
       hubMat
     );
     wheelGroup.add(hub);
 
-    // Rotation indicator spoke
     const spoke = new THREE.Mesh(
-      new THREE.BoxGeometry(
-        ATLAS_URDF.wheelR * 0.95,
-        ATLAS_URDF.wheelW + 0.005,
-        0.005
-      ),
+      new THREE.BoxGeometry(ATLAS_URDF.wheelR * 0.95, ATLAS_URDF.wheelW + 0.005, 0.005),
       deckMat
     );
     wheelGroup.add(spoke);
-
     return wheelGroup;
   };
 
@@ -331,7 +311,6 @@ function buildAtlasRobot(): {
   root.add(leftWheel);
   root.add(rightWheel);
 
-  // Front & back free-rolling casters
   for (const cx of [ATLAS_URDF.casterX, -ATLAS_URDF.casterX]) {
     const fork = new THREE.Mesh(
       new THREE.CylinderGeometry(0.011, 0.009, 0.028, 10),
@@ -350,30 +329,18 @@ function buildAtlasRobot(): {
     root.add(caster);
   }
 
-  // Lidar turret (exact URDF cylinder radius 0.035, length 0.04 at z=0.10)
   const lidarBase = new THREE.Mesh(
-    new THREE.CylinderGeometry(
-      ATLAS_URDF.lidarRadius * 1.05,
-      ATLAS_URDF.lidarRadius * 1.08,
-      ATLAS_URDF.lidarLength * 0.35,
-      24
-    ),
+    new THREE.CylinderGeometry(ATLAS_URDF.lidarRadius * 1.05, ATLAS_URDF.lidarRadius * 1.08, ATLAS_URDF.lidarLength * 0.35, 24),
     deckMat
   );
   lidarBase.rotation.x = Math.PI / 2;
   lidarBase.position.set(0, 0, ATLAS_URDF.lidarOffsetZ - ATLAS_URDF.lidarLength * 0.32);
-  lidarBase.castShadow = true;
   root.add(lidarBase);
 
   const lidarSpinner = new THREE.Group();
   lidarSpinner.position.set(0, 0, ATLAS_URDF.lidarOffsetZ + ATLAS_URDF.lidarLength * 0.08);
   const turret = new THREE.Mesh(
-    new THREE.CylinderGeometry(
-      ATLAS_URDF.lidarRadius,
-      ATLAS_URDF.lidarRadius,
-      ATLAS_URDF.lidarLength * 0.72,
-      24
-    ),
+    new THREE.CylinderGeometry(ATLAS_URDF.lidarRadius, ATLAS_URDF.lidarRadius, ATLAS_URDF.lidarLength * 0.72, 24),
     lidarMat
   );
   turret.rotation.x = Math.PI / 2;
@@ -388,7 +355,6 @@ function buildAtlasRobot(): {
   lidarSpinner.add(lensWindow);
   root.add(lidarSpinner);
 
-  // Soft contact shadow directly underneath chassis
   const shadowCanvas = document.createElement('canvas');
   shadowCanvas.width = 64;
   shadowCanvas.height = 64;
@@ -398,11 +364,10 @@ function buildAtlasRobot(): {
   grad.addColorStop(1, 'rgba(15, 23, 42, 0.0)');
   sCtx.fillStyle = grad;
   sCtx.fillRect(0, 0, 64, 64);
-  const shadowTex = new THREE.CanvasTexture(shadowCanvas);
   const contactShadow = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.38, 0.30),
+    new THREE.PlaneGeometry(0.38, 0.3),
     new THREE.MeshBasicMaterial({
-      map: shadowTex,
+      map: new THREE.CanvasTexture(shadowCanvas),
       transparent: true,
       depthWrite: false,
       polygonOffset: true,
@@ -423,6 +388,20 @@ function buildAtlasRobot(): {
   return { root, leftWheel, rightWheel, lidarSpinner, baseAxes, lidarAxes };
 }
 
+function disposeGroup(group: THREE.Group): void {
+  group.traverse((obj) => {
+    if (obj instanceof THREE.Mesh) {
+      obj.geometry.dispose();
+      if (Array.isArray(obj.material)) {
+        obj.material.forEach((m) => m.dispose());
+      } else {
+        obj.material.dispose();
+      }
+    }
+  });
+  group.clear();
+}
+
 const _camTarget = new THREE.Vector3();
 const _desiredCamPos = new THREE.Vector3();
 const _prevRobotPos = new THREE.Vector3();
@@ -435,13 +414,25 @@ export function AtlasViewport({
   options,
   onTelemetry,
   onScanUpdate,
+  onGoalReached,
+  onNavBlocked,
 }: AtlasViewportProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
-  const callbacksRef = useRef({ onTelemetry, onScanUpdate });
-  callbacksRef.current = { onTelemetry, onScanUpdate };
+  const callbacksRef = useRef({
+    onTelemetry,
+    onScanUpdate,
+    onGoalReached,
+    onNavBlocked,
+  });
+  callbacksRef.current = {
+    onTelemetry,
+    onScanUpdate,
+    onGoalReached,
+    onNavBlocked,
+  };
 
   const lastResetRef = useRef(options.resetToken);
   const cameraModePrevRef = useRef<CameraMode>(options.cameraMode);
@@ -454,13 +445,13 @@ export function AtlasViewport({
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x0f172a);
-    scene.fog = new THREE.Fog(0x0f172a, 10, 26);
+    scene.fog = new THREE.Fog(0x0f172a, 13, 34);
 
     const width = Math.max(container.clientWidth, 1);
     const height = Math.max(container.clientHeight, 1);
 
-    const camera = new THREE.PerspectiveCamera(45, width / height, 0.05, 80);
-    camera.position.set(4.1, 3.6, 4.3);
+    const camera = new THREE.PerspectiveCamera(45, width / height, 0.05, 90);
+    camera.position.set(5.2, 4.8, 5.4);
 
     const renderer = new THREE.WebGLRenderer({
       antialias: !isSoftwareGl,
@@ -469,9 +460,7 @@ export function AtlasViewport({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
-    renderer.setPixelRatio(
-      isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2)
-    );
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     renderer.setSize(width, height);
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -486,173 +475,237 @@ export function AtlasViewport({
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.07;
     controls.minDistance = 0.6;
-    controls.maxDistance = 18;
+    controls.maxDistance = 24;
     controls.maxPolarAngle = Math.PI * 0.485;
     controls.target.set(0, 0.1, 0);
     controls.update();
 
-    // ROS Z-up world container rotated into Three.js Y-up
     const rosWorld = new THREE.Group();
     rosWorld.rotation.x = -Math.PI / 2;
     scene.add(rosWorld);
 
-    // Lighting rig matching atlas_world.sdf directional sun + studio sky fill
     const hemi = new THREE.HemisphereLight(0xdbeafe, 0x334155, 0.85);
     scene.add(hemi);
 
     const sun = new THREE.DirectionalLight(0xfff7ed, 2.2);
-    // Sun direction (-0.5, 0.1, -0.9) in ROS Z-up -> light comes from (5, 9, 1) in Three Y-up
-    sun.position.set(5, 9, 2);
+    sun.position.set(6, 11, 3);
     sun.castShadow = !isSoftwareGl;
     sun.shadow.mapSize.set(2048, 2048);
-    sun.shadow.camera.left = -4.5;
-    sun.shadow.camera.right = 4.5;
-    sun.shadow.camera.top = 4.5;
-    sun.shadow.camera.bottom = -4.5;
+    sun.shadow.camera.left = -7;
+    sun.shadow.camera.right = 7;
+    sun.shadow.camera.top = 7;
+    sun.shadow.camera.bottom = -7;
     sun.shadow.camera.near = 1;
-    sun.shadow.camera.far = 22;
+    sun.shadow.camera.far = 28;
     sun.shadow.bias = -0.0005;
     sun.shadow.normalBias = 0.02;
     scene.add(sun);
 
     const rimLight = new THREE.DirectionalLight(0x93c5fd, 0.55);
-    rimLight.position.set(-5, 4, -5);
+    rimLight.position.set(-6, 4, -6);
     scene.add(rimLight);
 
     const maxAniso = renderer.capabilities.getMaxAnisotropy();
-    const groundTex = createGroundTexture(maxAniso);
     const wallTex = createWallTexture(maxAniso);
 
-    // Ground plane (20x20 m)
-    const groundMat = new THREE.MeshStandardMaterial({
-      map: groundTex,
-      roughness: 0.9,
-      metalness: 0.02,
-      polygonOffset: true,
-      polygonOffsetFactor: 1,
-    });
-    const ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(WORLD_SPEC.groundSize, WORLD_SPEC.groundSize),
-      groundMat
-    );
-    ground.receiveShadow = true;
-    rosWorld.add(ground);
+    const worldGroup = new THREE.Group();
+    rosWorld.add(worldGroup);
 
-    // odom origin TF frame
+    const dynamicGroup = new THREE.Group();
+    rosWorld.add(dynamicGroup);
+
     const odomAxes = buildAxesGroup(0.45, 0.006);
     odomAxes.position.set(0, 0, 0.004);
     rosWorld.add(odomAxes);
 
-    // Walls and box obstacle from atlas_world.sdf
-    const wallMat = new THREE.MeshStandardMaterial({
-      map: wallTex,
-      roughness: 0.82,
-      metalness: 0.05,
-    });
-    const boxObsMat = new THREE.MeshStandardMaterial({
-      color: 0xd97706,
-      roughness: 0.58,
-      metalness: 0.08,
-    });
-    const cylObsMat = new THREE.MeshStandardMaterial({
-      color: 0x0d9488,
-      roughness: 0.45,
-      metalness: 0.15,
-    });
+    const rebuildWorldMesh = (world: WorldDefinition) => {
+      disposeGroup(worldGroup);
 
-    for (const box of BOX_OBSTACLES) {
-      const geo = new THREE.BoxGeometry(box.sx, box.sy, box.sz);
-      const mesh = new THREE.Mesh(
-        geo,
-        box.kind === 'wall' ? wallMat : boxObsMat
+      const gTex = createGroundTexture(maxAniso, world.groundSize);
+      const ground = new THREE.Mesh(
+        new THREE.PlaneGeometry(world.groundSize, world.groundSize),
+        new THREE.MeshStandardMaterial({
+          map: gTex,
+          roughness: 0.9,
+          metalness: 0.02,
+          polygonOffset: true,
+          polygonOffsetFactor: 1,
+        })
       );
-      mesh.position.set(box.x, box.y, box.z);
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      rosWorld.add(mesh);
+      ground.receiveShadow = true;
+      worldGroup.add(ground);
 
-      if (box.kind === 'wall') {
-        const cap = new THREE.Mesh(
-          new THREE.BoxGeometry(box.sx, box.sy, 0.025),
+      for (const box of world.boxes) {
+        const mesh = new THREE.Mesh(
+          new THREE.BoxGeometry(box.sx, box.sy, box.sz),
+          box.kind === 'wall'
+            ? new THREE.MeshStandardMaterial({
+                map: wallTex,
+                roughness: 0.82,
+                metalness: 0.05,
+              })
+            : new THREE.MeshStandardMaterial({
+                color: box.color ?? 0xd97706,
+                roughness: 0.58,
+                metalness: 0.08,
+              })
+        );
+        mesh.position.set(box.x, box.y, box.z);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        worldGroup.add(mesh);
+
+        if (box.kind === 'wall') {
+          const cap = new THREE.Mesh(
+            new THREE.BoxGeometry(box.sx, box.sy, 0.025),
+            new THREE.MeshStandardMaterial({
+              color: 0x475569,
+              roughness: 0.7,
+              metalness: 0.25,
+            })
+          );
+          cap.position.set(box.x, box.y, box.z + box.sz * 0.5 + 0.012);
+          worldGroup.add(cap);
+        }
+      }
+
+      for (const cyl of world.cylinders) {
+        const mesh = new THREE.Mesh(
+          new THREE.CylinderGeometry(cyl.radius, cyl.radius, cyl.length, 28),
           new THREE.MeshStandardMaterial({
-            color: 0x475569,
-            roughness: 0.7,
-            metalness: 0.25,
+            color: cyl.color ?? 0x0d9488,
+            roughness: 0.45,
+            metalness: 0.15,
           })
         );
-        cap.position.set(box.x, box.y, box.z + box.sz * 0.5 + 0.012);
-        rosWorld.add(cap);
+        mesh.rotation.x = Math.PI / 2;
+        mesh.position.set(cyl.x, cyl.y, cyl.z);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        worldGroup.add(mesh);
       }
-    }
+    };
 
-    for (const cyl of CYLINDER_OBSTACLES) {
-      const geo = new THREE.CylinderGeometry(
-        cyl.radius,
-        cyl.radius,
-        cyl.length,
-        32
-      );
-      const mesh = new THREE.Mesh(geo, cylObsMat);
-      mesh.rotation.x = Math.PI / 2;
-      mesh.position.set(cyl.x, cyl.y, cyl.z);
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      rosWorld.add(mesh);
-    }
+    const rebuildDynamicObstacles = (obstacles: CylinderObstacle[]) => {
+      disposeGroup(dynamicGroup);
+      for (const d of obstacles) {
+        const coneGroup = new THREE.Group();
+        coneGroup.position.set(d.x, d.y, 0);
 
-    // Build composite ATLAS robot model
+        const body = new THREE.Mesh(
+          new THREE.CylinderGeometry(d.radius * 0.85, d.radius, d.length, 20),
+          new THREE.MeshStandardMaterial({
+            color: d.color ?? 0xe11d48,
+            roughness: 0.42,
+            metalness: 0.08,
+          })
+        );
+        body.rotation.x = Math.PI / 2;
+        body.position.z = d.length * 0.5;
+        body.castShadow = true;
+        coneGroup.add(body);
+
+        const stripe = new THREE.Mesh(
+          new THREE.CylinderGeometry(d.radius * 0.9, d.radius * 0.93, 0.07, 20),
+          new THREE.MeshStandardMaterial({
+            color: 0xf8fafc,
+            roughness: 0.4,
+            metalness: 0.1,
+          })
+        );
+        stripe.rotation.x = Math.PI / 2;
+        stripe.position.z = d.length * 0.65;
+        coneGroup.add(stripe);
+
+        dynamicGroup.add(coneGroup);
+      }
+    };
+
+    let currentWorldId = optionsRef.current.world.id;
+    let currentDynSig = '';
+    rebuildWorldMesh(optionsRef.current.world);
+
     const robot = buildAtlasRobot();
-    robot.root.position.set(0, 0, ATLAS_URDF.wheelR);
+    robot.root.position.set(
+      robotStateRef.current.x,
+      robotStateRef.current.y,
+      ATLAS_URDF.wheelR
+    );
     rosWorld.add(robot.root);
 
-    // Lidar 3D ray fan (LineSegments)
+    // Lidar 3D ray fan & hits
     const rayPositions = new Float32Array(LIDAR_SPEC.samples * 2 * 3);
     const rayGeo = new THREE.BufferGeometry();
     rayGeo.setAttribute('position', new THREE.BufferAttribute(rayPositions, 3));
-    const rayMat = new THREE.LineBasicMaterial({
-      color: 0x38bdf8,
-      transparent: true,
-      opacity: 0.28,
-      depthWrite: false,
-    });
-    const rayLines = new THREE.LineSegments(rayGeo, rayMat);
+    const rayLines = new THREE.LineSegments(
+      rayGeo,
+      new THREE.LineBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.24,
+        depthWrite: false,
+      })
+    );
     rayLines.frustumCulled = false;
     rosWorld.add(rayLines);
 
-    // Lidar 3D hit points (RViz style)
     const hitPositions = new Float32Array(LIDAR_SPEC.samples * 3);
     const hitGeo = new THREE.BufferGeometry();
     hitGeo.setAttribute('position', new THREE.BufferAttribute(hitPositions, 3));
-    const hitMat = new THREE.PointsMaterial({
-      color: 0xff3b30,
-      size: 0.06,
-      sizeAttenuation: true,
-      depthWrite: false,
-    });
-    const hitPoints = new THREE.Points(hitGeo, hitMat);
+    const hitPoints = new THREE.Points(
+      hitGeo,
+      new THREE.PointsMaterial({
+        color: 0xff3b30,
+        size: 0.06,
+        sizeAttenuation: true,
+        depthWrite: false,
+      })
+    );
     hitPoints.frustumCulled = false;
     rosWorld.add(hitPoints);
 
-    // Odometry trail line
+    // Odometry trail
     const trailPositions = new Float32Array(MAX_TRAIL_POINTS * 3);
     const trailGeo = new THREE.BufferGeometry();
-    trailGeo.setAttribute(
-      'position',
-      new THREE.BufferAttribute(trailPositions, 3)
-    );
+    trailGeo.setAttribute('position', new THREE.BufferAttribute(trailPositions, 3));
     trailGeo.setDrawRange(0, 0);
-    const trailMat = new THREE.LineBasicMaterial({
-      color: 0x34d399,
-      transparent: true,
-      opacity: 0.85,
-    });
-    const trailLine = new THREE.Line(trailGeo, trailMat);
+    const trailLine = new THREE.Line(
+      trailGeo,
+      new THREE.LineBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.8 })
+    );
     trailLine.frustumCulled = false;
     rosWorld.add(trailLine);
+
+    // Nav2 global path line + goal marker
+    const pathPositions = new Float32Array(400 * 3);
+    const pathGeo = new THREE.BufferGeometry();
+    pathGeo.setAttribute('position', new THREE.BufferAttribute(pathPositions, 3));
+    pathGeo.setDrawRange(0, 0);
+    const navPathLine = new THREE.Line(
+      pathGeo,
+      new THREE.LineBasicMaterial({ color: 0xfacc15, linewidth: 2 })
+    );
+    navPathLine.frustumCulled = false;
+    rosWorld.add(navPathLine);
+
+    const goalMarker = new THREE.Mesh(
+      new THREE.RingGeometry(0.11, 0.19, 28),
+      new THREE.MeshBasicMaterial({
+        color: 0xfacc15,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.9,
+      })
+    );
+    goalMarker.position.z = 0.015;
+    goalMarker.visible = false;
+    rosWorld.add(goalMarker);
 
     let trailCount = 0;
     let lastTrailX = 999;
     let lastTrailY = 999;
+    let collidedDuringNav = false;
+    let blockedCooldown = 0;
 
     const resetTrail = () => {
       trailCount = 0;
@@ -663,8 +716,6 @@ export function AtlasViewport({
 
     const syncLidarVisuals = (state: RobotState) => {
       const lz = ATLAS_URDF.wheelR + ATLAS_URDF.lidarOffsetZ;
-      const rAttr = rayGeo.attributes.position as THREE.BufferAttribute;
-      const hAttr = hitGeo.attributes.position as THREE.BufferAttribute;
       for (let i = 0; i < LIDAR_SPEC.samples; i++) {
         const valid = state.scanHitValid[i] === 1;
         const hx = state.scanHitX[i];
@@ -682,8 +733,8 @@ export function AtlasViewport({
         hitPositions[pBase + 1] = valid ? hy : 0;
         hitPositions[pBase + 2] = valid ? lz : -100;
       }
-      rAttr.needsUpdate = true;
-      hAttr.needsUpdate = true;
+      (rayGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      (hitGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
     };
 
     syncLidarVisuals(robotStateRef.current);
@@ -724,8 +775,8 @@ export function AtlasViewport({
           if (sync) gl.deleteSync(sync);
           return;
         }
-        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
-        if (state === gl.UNSIGNALED) {
+        const st = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (st === gl.UNSIGNALED) {
           frameId = window.setTimeout(poll, 5);
         } else {
           if (sync) gl.deleteSync(sync);
@@ -745,9 +796,27 @@ export function AtlasViewport({
       const opts = optionsRef.current;
       const state = robotStateRef.current;
 
+      if (opts.world.id !== currentWorldId) {
+        currentWorldId = opts.world.id;
+        rebuildWorldMesh(opts.world);
+        resetTrail();
+        collidedDuringNav = false;
+        syncLidarVisuals(state);
+        callbacksRef.current.onScanUpdate();
+      }
+
+      const dynSig = opts.dynamicObstacles
+        .map((d) => `${d.id}:${d.x.toFixed(2)},${d.y.toFixed(2)}`)
+        .join('|');
+      if (dynSig !== currentDynSig) {
+        currentDynSig = dynSig;
+        rebuildDynamicObstacles(opts.dynamicObstacles);
+      }
+
       if (opts.resetToken !== lastResetRef.current) {
         lastResetRef.current = opts.resetToken;
         resetTrail();
+        collidedDuringNav = false;
         syncLidarVisuals(state);
         callbacksRef.current.onScanUpdate();
         callbacksRef.current.onTelemetry(buildTelemetrySnapshot(state));
@@ -755,17 +824,57 @@ export function AtlasViewport({
 
       if (opts.cameraMode !== cameraModePrevRef.current) {
         cameraModePrevRef.current = opts.cameraMode;
-        if (opts.cameraMode === 'top') {
-          userTransitionActive = true;
-        } else if (opts.cameraMode === 'orbit') {
-          userTransitionActive = false;
+        if (opts.cameraMode === 'top') userTransitionActive = true;
+        else if (opts.cameraMode === 'orbit') userTransitionActive = false;
+      }
+
+      // Nav2 autonomous goal follower
+      if (!opts.paused && opts.navGoal && opts.navPath.length > 0 && !opts.watchdogTest) {
+        const minFront = getMinFrontScanRange(state);
+        const navCmd = computeNavCommand(
+          state.x,
+          state.y,
+          state.yaw,
+          opts.navPath,
+          opts.navConfig,
+          minFront
+        );
+        if (navCmd.reached) {
+          state.cmdVx = 0;
+          state.cmdWz = 0;
+          const hadCol = collidedDuringNav;
+          collidedDuringNav = false;
+          callbacksRef.current.onGoalReached(hadCol);
+        } else {
+          state.cmdVx = navCmd.vx;
+          state.cmdWz = navCmd.wz;
+          state.lastCmdSimTime = state.simTime;
+          if (navCmd.blockedFront) {
+            blockedCooldown += dt;
+            if (blockedCooldown > 1.2) {
+              blockedCooldown = 0;
+              callbacksRef.current.onNavBlocked();
+            }
+          } else {
+            blockedCooldown = 0;
+          }
         }
       }
 
       _prevRobotPos.set(state.x, 0, -state.y);
 
       if (!opts.paused) {
-        const { didScan } = stepSimulation(state, dt);
+        const { didScan } = stepSimulation(
+          state,
+          dt,
+          opts.world,
+          opts.dynamicObstacles,
+          opts.pidConfig,
+          opts.watchdogTest
+        );
+        if (state.colliding && opts.navGoal) {
+          collidedDuringNav = true;
+        }
         if (didScan) {
           occupancyGridRef.current.integrateScan(state);
           syncLidarVisuals(state);
@@ -773,17 +882,14 @@ export function AtlasViewport({
         }
       }
 
-      // Sync composite robot mesh transforms in ROS Z-up coordinates
       robot.root.position.set(state.x, state.y, ATLAS_URDF.wheelR);
       robot.root.rotation.z = state.yaw;
       robot.leftWheel.rotation.y = state.leftWheelAngle;
       robot.rightWheel.rotation.y = state.rightWheelAngle;
       if (!opts.paused) {
-        // RPLIDAR A1M8 spins continuously (~10 Hz visual speed slowed slightly for readability)
         robot.lidarSpinner.rotation.z += dt * 10;
       }
 
-      // Toggle overlays
       rayLines.visible = opts.showLidarRays;
       hitPoints.visible = opts.showLidarPoints;
       odomAxes.visible = opts.showTfFrames;
@@ -791,7 +897,22 @@ export function AtlasViewport({
       robot.lidarAxes.visible = opts.showTfFrames;
       trailLine.visible = opts.showOdomTrail;
 
-      // Append trail point when robot moves >= 0.03 m
+      // Sync Nav2 path + goal marker
+      if (opts.navGoal) {
+        goalMarker.visible = true;
+        goalMarker.position.set(opts.navGoal.x, opts.navGoal.y, 0.015);
+      } else {
+        goalMarker.visible = false;
+      }
+      const pLen = Math.min(opts.navPath.length, 400);
+      for (let i = 0; i < pLen; i++) {
+        pathPositions[i * 3] = opts.navPath[i].x;
+        pathPositions[i * 3 + 1] = opts.navPath[i].y;
+        pathPositions[i * 3 + 2] = 0.025;
+      }
+      pathGeo.setDrawRange(0, pLen);
+      (pathGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+
       if (Math.hypot(state.x - lastTrailX, state.y - lastTrailY) >= 0.03) {
         lastTrailX = state.x;
         lastTrailY = state.y;
@@ -809,11 +930,9 @@ export function AtlasViewport({
           trailPositions[idx + 2] = 0.008;
         }
         trailGeo.setDrawRange(0, trailCount);
-        (trailGeo.attributes.position as THREE.BufferAttribute).needsUpdate =
-          true;
+        (trailGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
       }
 
-      // Camera mode handling
       _curRobotPos.set(state.x, 0, -state.y);
       if (opts.cameraMode === 'follow') {
         _deltaPos.subVectors(_curRobotPos, _prevRobotPos);
@@ -823,10 +942,10 @@ export function AtlasViewport({
         controls.target.lerp(_camTarget, 1 - Math.exp(-8 * dt));
       } else if (opts.cameraMode === 'top' && userTransitionActive) {
         _camTarget.set(0, 0, 0);
-        _desiredCamPos.set(0, 8.8, 0.05);
+        _desiredCamPos.set(0, opts.world.mapExtent * 1.15, 0.05);
         camera.position.lerp(_desiredCamPos, 1 - Math.exp(-6 * dt));
         controls.target.lerp(_camTarget, 1 - Math.exp(-6 * dt));
-        if (camera.position.distanceTo(_desiredCamPos) < 0.04) {
+        if (camera.position.distanceTo(_desiredCamPos) < 0.05) {
           userTransitionActive = false;
         }
       }
@@ -839,11 +958,8 @@ export function AtlasViewport({
         callbacksRef.current.onTelemetry(buildTelemetrySnapshot(state));
       }
 
-      if (isSoftwareGl) {
-        afterDraw(tick);
-      } else {
-        frameId = requestAnimationFrame(tick);
-      }
+      if (isSoftwareGl) afterDraw(tick);
+      else frameId = requestAnimationFrame(tick);
     }
 
     frameId = requestAnimationFrame(tick);
@@ -855,15 +971,14 @@ export function AtlasViewport({
       resizeObserver.disconnect();
       controls.removeEventListener('start', stopAutoTransition);
       controls.dispose();
+      disposeGroup(worldGroup);
+      disposeGroup(dynamicGroup);
       envTarget.dispose();
-      groundTex.dispose();
       wallTex.dispose();
       rayGeo.dispose();
-      rayMat.dispose();
       hitGeo.dispose();
-      hitMat.dispose();
       trailGeo.dispose();
-      trailMat.dispose();
+      pathGeo.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);

@@ -1,9 +1,11 @@
+import { ATLAS_URDF, LIDAR_SPEC } from './constants.ts';
 import {
-  ATLAS_URDF,
-  BOX_OBSTACLES,
-  CYLINDER_OBSTACLES,
-  LIDAR_SPEC,
-} from './constants.ts';
+  DEFAULT_PID_CONFIG,
+  Esp32ControllerSim,
+  type PidConfig,
+  type PidSample,
+} from './pidController.ts';
+import type { CylinderObstacle, WorldDefinition } from './worlds.ts';
 
 export interface RobotState {
   simTime: number;
@@ -14,10 +16,18 @@ export interface RobotState {
   wz: number;
   cmdVx: number;
   cmdWz: number;
+  lastCmdSimTime: number;
   leftWheelAngle: number;
   rightWheelAngle: number;
   leftWheelVel: number;
   rightWheelVel: number;
+  leftPwm: number;
+  rightPwm: number;
+  leftTicks: number;
+  rightTicks: number;
+  watchdogTripped: boolean;
+  imuAngVelZ: number;
+  imuAccelX: number;
   colliding: boolean;
   scanRanges: Float32Array;
   scanHitX: Float32Array;
@@ -25,8 +35,12 @@ export interface RobotState {
   scanHitValid: Uint8Array;
   scanCount: number;
   odomCount: number;
+  imuCount: number;
   lastScanTime: number;
   lastOdomTime: number;
+  lastImuTime: number;
+  prevVx: number;
+  esp32: Esp32ControllerSim;
 }
 
 export interface TelemetrySnapshot {
@@ -42,34 +56,50 @@ export interface TelemetrySnapshot {
   rightWheelAngle: number;
   leftWheelVel: number;
   rightWheelVel: number;
+  leftPwm: number;
+  rightPwm: number;
+  leftTicks: number;
+  rightTicks: number;
+  watchdogTripped: boolean;
+  imuAngVelZ: number;
+  imuAccelX: number;
   colliding: boolean;
   minRange: number;
+  minFrontRange: number;
   maxValidRange: number;
   validRays: number;
   scanCount: number;
   odomCount: number;
+  imuCount: number;
+  pidHistory: PidSample[];
 }
 
-const ROBOT_COLLISION_RADIUS = Math.hypot(
-  ATLAS_URDF.bodyX * 0.5,
-  ATLAS_URDF.bodyY * 0.5
-) * 0.88;
+const ROBOT_COLLISION_RADIUS =
+  Math.hypot(ATLAS_URDF.bodyX * 0.5, ATLAS_URDF.bodyY * 0.5) * 0.88;
 
-export function createInitialRobotState(): RobotState {
+export function createInitialRobotState(world: WorldDefinition): RobotState {
   const n = LIDAR_SPEC.samples;
   const state: RobotState = {
     simTime: 0,
-    x: 0,
-    y: 0,
-    yaw: 0,
+    x: world.spawnX,
+    y: world.spawnY,
+    yaw: world.spawnYaw,
     vx: 0,
     wz: 0,
     cmdVx: 0,
     cmdWz: 0,
+    lastCmdSimTime: 0,
     leftWheelAngle: 0,
     rightWheelAngle: 0,
     leftWheelVel: 0,
     rightWheelVel: 0,
+    leftPwm: 0,
+    rightPwm: 0,
+    leftTicks: 0,
+    rightTicks: 0,
+    watchdogTripped: false,
+    imuAngVelZ: 0,
+    imuAccelX: 0,
     colliding: false,
     scanRanges: new Float32Array(n),
     scanHitX: new Float32Array(n),
@@ -77,32 +107,51 @@ export function createInitialRobotState(): RobotState {
     scanHitValid: new Uint8Array(n),
     scanCount: 0,
     odomCount: 0,
+    imuCount: 0,
     lastScanTime: -1,
     lastOdomTime: -1,
+    lastImuTime: -1,
+    prevVx: 0,
+    esp32: new Esp32ControllerSim(),
   };
-  computeLidarScan(state);
+  computeLidarScan(state, world, []);
   return state;
 }
 
-export function resetRobotState(state: RobotState): void {
+export function resetRobotState(
+  state: RobotState,
+  world: WorldDefinition
+): void {
   state.simTime = 0;
-  state.x = 0;
-  state.y = 0;
-  state.yaw = 0;
+  state.x = world.spawnX;
+  state.y = world.spawnY;
+  state.yaw = world.spawnYaw;
   state.vx = 0;
   state.wz = 0;
   state.cmdVx = 0;
   state.cmdWz = 0;
+  state.lastCmdSimTime = 0;
   state.leftWheelAngle = 0;
   state.rightWheelAngle = 0;
   state.leftWheelVel = 0;
   state.rightWheelVel = 0;
+  state.leftPwm = 0;
+  state.rightPwm = 0;
+  state.leftTicks = 0;
+  state.rightTicks = 0;
+  state.watchdogTripped = false;
+  state.imuAngVelZ = 0;
+  state.imuAccelX = 0;
   state.colliding = false;
   state.scanCount = 0;
   state.odomCount = 0;
+  state.imuCount = 0;
   state.lastScanTime = -1;
   state.lastOdomTime = -1;
-  computeLidarScan(state);
+  state.lastImuTime = -1;
+  state.prevVx = 0;
+  state.esp32.reset();
+  computeLidarScan(state, world, []);
 }
 
 function resolveCircleVsBox(
@@ -231,7 +280,11 @@ function rayIntersectCircle(
   return Infinity;
 }
 
-export function computeLidarScan(state: RobotState): void {
+export function computeLidarScan(
+  state: RobotState,
+  world: WorldDefinition,
+  dynamicObstacles: CylinderObstacle[]
+): void {
   const { samples, minAngle, maxAngle, minRange, maxRange, resolution } =
     LIDAR_SPEC;
   const angleStep = (maxAngle - minAngle) / samples;
@@ -247,8 +300,8 @@ export function computeLidarScan(state: RobotState): void {
     let best: number = maxRange;
     let hit = false;
 
-    for (let b = 0; b < BOX_OBSTACLES.length; b++) {
-      const box = BOX_OBSTACLES[b];
+    for (let b = 0; b < world.boxes.length; b++) {
+      const box = world.boxes[b];
       const hx = box.sx * 0.5;
       const hy = box.sy * 0.5;
       const t = rayIntersectAABB(
@@ -268,9 +321,18 @@ export function computeLidarScan(state: RobotState): void {
       }
     }
 
-    for (let c = 0; c < CYLINDER_OBSTACLES.length; c++) {
-      const cyl = CYLINDER_OBSTACLES[c];
+    for (let c = 0; c < world.cylinders.length; c++) {
+      const cyl = world.cylinders[c];
       const t = rayIntersectCircle(ox, oy, dx, dy, cyl.x, cyl.y, cyl.radius, best);
+      if (t < best) {
+        best = t;
+        hit = true;
+      }
+    }
+
+    for (let d = 0; d < dynamicObstacles.length; d++) {
+      const dyn = dynamicObstacles[d];
+      const t = rayIntersectCircle(ox, oy, dx, dy, dyn.x, dyn.y, dyn.radius, best);
       if (t < best) {
         best = t;
         hit = true;
@@ -295,34 +357,77 @@ export function computeLidarScan(state: RobotState): void {
   state.lastScanTime = state.simTime;
 }
 
+export function getMinFrontScanRange(state: RobotState): number {
+  const { samples, minAngle, maxAngle, maxRange } = LIDAR_SPEC;
+  const step = (maxAngle - minAngle) / samples;
+  let minFront: number = maxRange;
+  for (let i = 0; i < samples; i++) {
+    if (!state.scanHitValid[i]) continue;
+    const localAngle = minAngle + i * step;
+    if (Math.abs(localAngle) <= 0.55) {
+      const r = state.scanRanges[i];
+      if (r < minFront) minFront = r;
+    }
+  }
+  return minFront;
+}
+
 export function stepSimulation(
   state: RobotState,
-  dt: number
+  dt: number,
+  world: WorldDefinition,
+  dynamicObstacles: CylinderObstacle[],
+  pidConfig: PidConfig = DEFAULT_PID_CONFIG,
+  watchdogActiveTest = false
 ): { didScan: boolean; didOdom: boolean } {
   const clampedDt = Math.min(Math.max(dt, 0), 0.05);
   state.simTime += clampedDt;
 
-  // First-order wheel motor response smoothing (matches physical inertia without jitter)
-  const alpha = 1 - Math.exp(-16 * clampedDt);
-  state.vx += (state.cmdVx - state.vx) * alpha;
-  state.wz += (state.cmdWz - state.wz) * alpha;
+  // Compute desired left/right wheel angular velocity from /cmd_vel
+  const halfSep = ATLAS_URDF.wheelSeparation * 0.5;
+  const targetLeftRad = (state.cmdVx - state.cmdWz * halfSep) / ATLAS_URDF.wheelR;
+  const targetRightRad = (state.cmdVx + state.cmdWz * halfSep) / ATLAS_URDF.wheelR;
 
-  if (Math.abs(state.cmdVx) < 1e-4 && Math.abs(state.vx) < 1e-4) state.vx = 0;
-  if (Math.abs(state.cmdWz) < 1e-4 && Math.abs(state.wz) < 1e-4) state.wz = 0;
+  // Run closed-loop ESP32 PID controller (including watchdog timeout)
+  const timeSinceCmdMs = watchdogActiveTest
+    ? pidConfig.watchdogMs + 100
+    : Math.max(0, (state.simTime - state.lastCmdSimTime) * 1000);
 
-  // Midpoint integration for differential drive kinematics
+  const { leftRad, rightRad } = state.esp32.step(
+    state.simTime,
+    clampedDt,
+    targetLeftRad,
+    targetRightRad,
+    timeSinceCmdMs,
+    pidConfig
+  );
+
+  state.leftWheelVel = leftRad;
+  state.rightWheelVel = rightRad;
+  state.leftPwm = state.esp32.left.pwm;
+  state.rightPwm = state.esp32.right.pwm;
+  state.leftTicks = state.esp32.left.encoderTicks;
+  state.rightTicks = state.esp32.right.encoderTicks;
+  state.watchdogTripped = state.esp32.watchdogTripped;
+
+  // Forward differential drive kinematics from actual wheel speeds
+  const vLeft = leftRad * ATLAS_URDF.wheelR;
+  const vRight = rightRad * ATLAS_URDF.wheelR;
+  state.prevVx = state.vx;
+  state.vx = (vRight + vLeft) * 0.5;
+  state.wz = (vRight - vLeft) / ATLAS_URDF.wheelSeparation;
+
   const midYaw = state.yaw + state.wz * clampedDt * 0.5;
   let nextX = state.x + state.vx * Math.cos(midYaw) * clampedDt;
   let nextY = state.y + state.vx * Math.sin(midYaw) * clampedDt;
   let nextYaw = state.yaw + state.wz * clampedDt;
 
-  // Normalize yaw to [-pi, pi]
   while (nextYaw > Math.PI) nextYaw -= Math.PI * 2;
   while (nextYaw < -Math.PI) nextYaw += Math.PI * 2;
 
   let collided = false;
-  for (let b = 0; b < BOX_OBSTACLES.length; b++) {
-    const box = BOX_OBSTACLES[b];
+  for (let b = 0; b < world.boxes.length; b++) {
+    const box = world.boxes[b];
     const [rx, ry, hit] = resolveCircleVsBox(
       nextX,
       nextY,
@@ -337,8 +442,8 @@ export function stepSimulation(
     if (hit) collided = true;
   }
 
-  for (let c = 0; c < CYLINDER_OBSTACLES.length; c++) {
-    const cyl = CYLINDER_OBSTACLES[c];
+  for (let c = 0; c < world.cylinders.length; c++) {
+    const cyl = world.cylinders[c];
     const [rx, ry, hit] = resolveCircleVsCylinder(
       nextX,
       nextY,
@@ -352,32 +457,46 @@ export function stepSimulation(
     if (hit) collided = true;
   }
 
+  for (let d = 0; d < dynamicObstacles.length; d++) {
+    const dyn = dynamicObstacles[d];
+    const [rx, ry, hit] = resolveCircleVsCylinder(
+      nextX,
+      nextY,
+      ROBOT_COLLISION_RADIUS,
+      dyn.x,
+      dyn.y,
+      dyn.radius
+    );
+    nextX = rx;
+    nextY = ry;
+    if (hit) collided = true;
+  }
+
   state.x = nextX;
   state.y = nextY;
   state.yaw = nextYaw;
   state.colliding = collided;
-
-  // DiffDrive wheel velocities: v_r = v + w * L/2, v_l = v - w * L/2
-  const halfSep = ATLAS_URDF.wheelSeparation * 0.5;
-  const vLeft = state.vx - state.wz * halfSep;
-  const vRight = state.vx + state.wz * halfSep;
-  state.leftWheelVel = vLeft / ATLAS_URDF.wheelR;
-  state.rightWheelVel = vRight / ATLAS_URDF.wheelR;
   state.leftWheelAngle += state.leftWheelVel * clampedDt;
   state.rightWheelAngle += state.rightWheelVel * clampedDt;
 
+  // Simulated MPU6050 IMU update (50 Hz)
+  if (state.simTime - state.lastImuTime >= 1 / ATLAS_URDF.imuPublishHz) {
+    state.lastImuTime = state.simTime;
+    state.imuAngVelZ = state.wz;
+    state.imuAccelX = clampedDt > 1e-4 ? (state.vx - state.prevVx) / clampedDt : 0;
+    state.imuCount += 1;
+  }
+
   let didOdom = false;
-  const odomPeriod = 1 / ATLAS_URDF.odomPublishHz;
-  if (state.simTime - state.lastOdomTime >= odomPeriod) {
+  if (state.simTime - state.lastOdomTime >= 1 / ATLAS_URDF.odomPublishHz) {
     state.lastOdomTime = state.simTime;
     state.odomCount += 1;
     didOdom = true;
   }
 
   let didScan = false;
-  const scanPeriod = 1 / LIDAR_SPEC.updateRateHz;
-  if (state.simTime - state.lastScanTime >= scanPeriod) {
-    computeLidarScan(state);
+  if (state.simTime - state.lastScanTime >= 1 / LIDAR_SPEC.updateRateHz) {
+    computeLidarScan(state, world, dynamicObstacles);
     didScan = true;
   }
 
@@ -411,11 +530,21 @@ export function buildTelemetrySnapshot(state: RobotState): TelemetrySnapshot {
     rightWheelAngle: state.rightWheelAngle,
     leftWheelVel: state.leftWheelVel,
     rightWheelVel: state.rightWheelVel,
+    leftPwm: state.leftPwm,
+    rightPwm: state.rightPwm,
+    leftTicks: state.leftTicks,
+    rightTicks: state.rightTicks,
+    watchdogTripped: state.watchdogTripped,
+    imuAngVelZ: state.imuAngVelZ,
+    imuAccelX: state.imuAccelX,
     colliding: state.colliding,
     minRange: Number.isFinite(minRange) ? minRange : LIDAR_SPEC.maxRange,
+    minFrontRange: getMinFrontScanRange(state),
     maxValidRange,
     validRays,
     scanCount: state.scanCount,
     odomCount: state.odomCount,
+    imuCount: state.imuCount,
+    pidHistory: state.esp32.history.slice(-100),
   };
 }

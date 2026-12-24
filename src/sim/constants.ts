@@ -1,23 +1,3 @@
-export interface BoxObstacle {
-  id: string;
-  x: number;
-  y: number;
-  z: number;
-  sx: number;
-  sy: number;
-  sz: number;
-  kind: 'wall' | 'obstacle';
-}
-
-export interface CylinderObstacle {
-  id: string;
-  x: number;
-  y: number;
-  z: number;
-  radius: number;
-  length: number;
-}
-
 export const ATLAS_URDF = {
   bodyX: 0.26,
   bodyY: 0.18,
@@ -39,6 +19,7 @@ export const ATLAS_URDF = {
   massLidar: 0.17,
   spawnZ: 0.05,
   odomPublishHz: 30,
+  imuPublishHz: 50,
 } as const;
 
 export const LIDAR_SPEC = {
@@ -64,17 +45,21 @@ export const WORLD_SPEC = {
   mapExtent: 7.0,
 } as const;
 
-export const BOX_OBSTACLES: BoxObstacle[] = [
-  { id: 'wall_n', x: 0, y: 3, z: 0.25, sx: 6.1, sy: 0.1, sz: 0.5, kind: 'wall' },
-  { id: 'wall_s', x: 0, y: -3, z: 0.25, sx: 6.1, sy: 0.1, sz: 0.5, kind: 'wall' },
-  { id: 'wall_e', x: 3, y: 0, z: 0.25, sx: 0.1, sy: 6.1, sz: 0.5, kind: 'wall' },
-  { id: 'wall_w', x: -3, y: 0, z: 0.25, sx: 0.1, sy: 6.1, sz: 0.5, kind: 'wall' },
-  { id: 'obs_box', x: 1.2, y: 0.8, z: 0.25, sx: 0.5, sy: 0.5, sz: 0.5, kind: 'obstacle' },
-];
+export interface Nav2Config {
+  maxLinearSpeed: number;
+  maxAngularSpeed: number;
+  inflationRadius: number;
+  goalTolerance: number;
+  footprintRadius: number;
+}
 
-export const CYLINDER_OBSTACLES: CylinderObstacle[] = [
-  { id: 'obs_cyl', x: -1.0, y: -1.0, z: 0.25, radius: 0.25, length: 0.5 },
-];
+export const DEFAULT_NAV2_CONFIG: Nav2Config = {
+  maxLinearSpeed: 0.25,
+  maxAngularSpeed: 0.85,
+  inflationRadius: 0.28,
+  goalTolerance: 0.16,
+  footprintRadius: Math.hypot(0.13, 0.11),
+};
 
 export interface BridgeTopicMeta {
   topic: string;
@@ -97,7 +82,7 @@ export const BRIDGE_TOPICS: BridgeTopicMeta[] = [
     rosType: 'geometry_msgs/msg/Twist',
     gzType: 'gz.msgs.Twist',
     direction: 'ROS_TO_GZ',
-    rateLabel: 'on input',
+    rateLabel: 'on input / Nav2',
   },
   {
     topic: '/odom',
@@ -105,6 +90,13 @@ export const BRIDGE_TOPICS: BridgeTopicMeta[] = [
     gzType: 'gz.msgs.Odometry',
     direction: 'GZ_TO_ROS',
     rateLabel: '30 Hz',
+  },
+  {
+    topic: '/imu',
+    rosType: 'sensor_msgs/msg/Imu',
+    gzType: 'gz.msgs.IMU',
+    direction: 'GZ_TO_ROS',
+    rateLabel: '50 Hz',
   },
   {
     topic: '/tf',

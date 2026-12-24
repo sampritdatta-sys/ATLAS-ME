@@ -1,22 +1,34 @@
 import { useEffect, useRef } from 'react';
 import { LIDAR_SPEC } from '../sim/constants.ts';
 import type { OccupancyGrid } from '../sim/occupancyGrid.ts';
+import type { Waypoint } from '../sim/planner.ts';
 import type { RobotState } from '../sim/simulation.ts';
+import type { CylinderObstacle, WorldDefinition } from '../sim/worlds.ts';
 
-export type RadarViewMode = 'scan' | 'slam';
+export type RadarViewMode = 'scan' | 'slam' | 'nav2';
 
 interface LidarRadarProps {
   robotStateRef: React.MutableRefObject<RobotState>;
   occupancyGridRef: React.MutableRefObject<OccupancyGrid>;
+  world: WorldDefinition;
+  dynamicObstacles: CylinderObstacle[];
+  navPath: Waypoint[];
+  navGoal: Waypoint | null;
   mode: RadarViewMode;
   scanTick: number;
+  onSelectGoal?: (goal: Waypoint) => void;
 }
 
 export function LidarRadar({
   robotStateRef,
   occupancyGridRef,
+  world,
+  dynamicObstacles,
+  navPath,
+  navGoal,
   mode,
   scanTick,
+  onSelectGoal,
 }: LidarRadarProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -38,22 +50,17 @@ export function LidarRadar({
       ctx.fillStyle = '#090f1d';
       ctx.fillRect(0, 0, w, h);
 
-      const maxDisplayRange = 4.8; // meters (fits the 6m room nicely)
+      const maxDisplayRange = Math.max(4.8, world.mapExtent * 0.55);
       const scale = (Math.min(w, h) * 0.45) / maxDisplayRange;
 
-      // Range rings
       ctx.strokeStyle = 'rgba(100, 116, 139, 0.25)';
       ctx.lineWidth = 1;
-      for (let r = 1; r <= 4; r++) {
+      for (let r = 1; r <= Math.floor(maxDisplayRange); r++) {
         ctx.beginPath();
         ctx.arc(cx, cy, r * scale, 0, Math.PI * 2);
         ctx.stroke();
-        ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
-        ctx.font = '9px ui-monospace, monospace';
-        ctx.fillText(`${r}m`, cx + 3, cy - r * scale + 9);
       }
 
-      // Crosshairs
       ctx.beginPath();
       ctx.moveTo(cx, 8);
       ctx.lineTo(cx, h - 8);
@@ -61,27 +68,28 @@ export function LidarRadar({
       ctx.lineTo(w - 8, cy);
       ctx.stroke();
 
-      // Lidar rays (forward +X points UP on the polar radar)
       ctx.strokeStyle = 'rgba(56, 189, 248, 0.16)';
-      ctx.lineWidth = 1;
       for (let i = 0; i < LIDAR_SPEC.samples; i += 6) {
         if (!state.scanHitValid[i]) continue;
-        const angle = LIDAR_SPEC.minAngle + (i * (LIDAR_SPEC.maxAngle - LIDAR_SPEC.minAngle)) / LIDAR_SPEC.samples;
+        const angle =
+          LIDAR_SPEC.minAngle +
+          (i * (LIDAR_SPEC.maxAngle - LIDAR_SPEC.minAngle)) / LIDAR_SPEC.samples;
         const range = Math.min(state.scanRanges[i], maxDisplayRange);
-        // Local ROS X (forward) -> screen -Y; local ROS Y (left) -> screen -X
-        const px = cx - Math.sin(angle) * range * scale;
-        const py = cy - Math.cos(angle) * range * scale;
         ctx.beginPath();
         ctx.moveTo(cx, cy);
-        ctx.lineTo(px, py);
+        ctx.lineTo(
+          cx - Math.sin(angle) * range * scale,
+          cy - Math.cos(angle) * range * scale
+        );
         ctx.stroke();
       }
 
-      // Hit points
       ctx.fillStyle = '#fb7185';
       for (let i = 0; i < LIDAR_SPEC.samples; i++) {
         if (!state.scanHitValid[i]) continue;
-        const angle = LIDAR_SPEC.minAngle + (i * (LIDAR_SPEC.maxAngle - LIDAR_SPEC.minAngle)) / LIDAR_SPEC.samples;
+        const angle =
+          LIDAR_SPEC.minAngle +
+          (i * (LIDAR_SPEC.maxAngle - LIDAR_SPEC.minAngle)) / LIDAR_SPEC.samples;
         const range = state.scanRanges[i];
         if (range > maxDisplayRange * 1.15) continue;
         const px = cx - Math.sin(angle) * range * scale;
@@ -89,7 +97,6 @@ export function LidarRadar({
         ctx.fillRect(px - 1.2, py - 1.2, 2.4, 2.4);
       }
 
-      // Robot footprint at center pointing UP
       ctx.fillStyle = '#2563eb';
       ctx.fillRect(cx - 5, cy - 7, 10, 14);
       ctx.fillStyle = '#38bdf8';
@@ -98,58 +105,125 @@ export function LidarRadar({
       ctx.beginPath();
       ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
       ctx.fill();
-    } else {
-      // SLAM Occupancy Grid (5 cm cells: gray unknown, white free, black wall)
-      const grid = occupancyGridRef.current;
-      ctx.fillStyle = '#64748b';
-      ctx.fillRect(0, 0, w, h);
-
-      const cellW = w / grid.width;
-      const cellH = h / grid.height;
-
-      for (let gy = 0; gy < grid.height; gy++) {
-        for (let gx = 0; gx < grid.width; gx++) {
-          const val = grid.logOdds[gy * grid.width + gx];
-          if (Math.abs(val) < 0.05) continue;
-          if (val > 0.2) {
-            ctx.fillStyle = '#020617';
-          } else {
-            ctx.fillStyle = '#e2e8f0';
-          }
-          // World +X right, +Y up
-          const sx = gx * cellW;
-          const sy = (grid.height - 1 - gy) * cellH;
-          ctx.fillRect(sx, sy, Math.ceil(cellW), Math.ceil(cellH));
-        }
-      }
-
-      // Robot pose arrow in world coordinates
-      const rx = ((state.x - grid.originX) / (grid.width * grid.cellSize)) * w;
-      const ry =
-        h - ((state.y - grid.originY) / (grid.height * grid.cellSize)) * h;
-      ctx.save();
-      ctx.translate(rx, ry);
-      ctx.rotate(-state.yaw);
-      ctx.fillStyle = '#2563eb';
-      ctx.beginPath();
-      ctx.moveTo(8, 0);
-      ctx.lineTo(-5, -5);
-      ctx.lineTo(-5, 5);
-      ctx.closePath();
-      ctx.fill();
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.restore();
+      return;
     }
-  }, [mode, scanTick, robotStateRef, occupancyGridRef]);
+
+    const grid = occupancyGridRef.current;
+    const extent = grid.width * grid.cellSize;
+    const toSx = (wx: number) => ((wx - grid.originX) / extent) * w;
+    const toSy = (wy: number) => h - ((wy - grid.originY) / extent) * h;
+
+    // Occupancy Grid background
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(0, 0, w, h);
+
+    const cellW = w / grid.width;
+    const cellH = h / grid.height;
+
+    for (let gy = 0; gy < grid.height; gy++) {
+      for (let gx = 0; gx < grid.width; gx++) {
+        const val = grid.logOdds[gy * grid.width + gx];
+        if (Math.abs(val) < 0.05) continue;
+        ctx.fillStyle = val > 0.2 ? '#020617' : '#e2e8f0';
+        ctx.fillRect(gx * cellW, (grid.height - 1 - gy) * cellH, Math.ceil(cellW), Math.ceil(cellH));
+      }
+    }
+
+    // In Nav2 mode, also draw subtle blueprint overlay of walls & dynamic obstacles for goal clicking
+    if (mode === 'nav2') {
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.52)';
+      for (const b of world.boxes) {
+        const x1 = toSx(b.x - b.sx * 0.5);
+        const y1 = toSy(b.y + b.sy * 0.5);
+        const bw = (b.sx / extent) * w;
+        const bh = (b.sy / extent) * h;
+        ctx.fillRect(x1, y1, Math.max(1.5, bw), Math.max(1.5, bh));
+      }
+      for (const c of world.cylinders) {
+        ctx.beginPath();
+        ctx.arc(toSx(c.x), toSy(c.y), Math.max(2, (c.radius / extent) * w), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Dynamic obstacles
+    ctx.fillStyle = '#e11d48';
+    for (const d of dynamicObstacles) {
+      ctx.beginPath();
+      ctx.arc(toSx(d.x), toSy(d.y), Math.max(3, (d.radius / extent) * w), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Planned Nav2 global path
+    if (navPath.length > 1) {
+      ctx.strokeStyle = '#eab308';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(toSx(navPath[0].x), toSy(navPath[0].y));
+      for (let i = 1; i < navPath.length; i++) {
+        ctx.lineTo(toSx(navPath[i].x), toSy(navPath[i].y));
+      }
+      ctx.stroke();
+    }
+
+    // Goal crosshair
+    if (navGoal) {
+      const gx = toSx(navGoal.x);
+      const gy = toSy(navGoal.y);
+      ctx.strokeStyle = '#facc15';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(gx, gy, 5.5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(gx - 8, gy);
+      ctx.lineTo(gx + 8, gy);
+      ctx.moveTo(gx, gy - 8);
+      ctx.lineTo(gx, gy + 8);
+      ctx.stroke();
+    }
+
+    // Robot pose arrow
+    const rx = toSx(state.x);
+    const ry = toSy(state.y);
+    ctx.save();
+    ctx.translate(rx, ry);
+    ctx.rotate(-state.yaw);
+    ctx.fillStyle = '#2563eb';
+    ctx.beginPath();
+    ctx.moveTo(8, 0);
+    ctx.lineTo(-5, -5);
+    ctx.lineTo(-5, 5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
+  }, [mode, scanTick, robotStateRef, occupancyGridRef, world, dynamicObstacles, navPath, navGoal]);
+
+  const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!onSelectGoal || mode === 'scan') return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const nx = (e.clientX - rect.left) / rect.width;
+    const ny = (e.clientY - rect.top) / rect.height;
+    const grid = occupancyGridRef.current;
+    const extent = grid.width * grid.cellSize;
+    const wx = grid.originX + nx * extent;
+    const wy = grid.originY + (1 - ny) * extent;
+    onSelectGoal({ x: wx, y: wy });
+  };
 
   return (
     <canvas
       ref={canvasRef}
-      width={200}
-      height={200}
-      className="w-full aspect-square rounded-lg border border-slate-700/80 bg-slate-950 block"
+      width={220}
+      height={220}
+      onClick={handleClick}
+      className={`w-full aspect-square rounded-lg border border-slate-700/80 bg-slate-950 block ${
+        mode === 'scan' ? '' : 'cursor-crosshair'
+      }`}
+      title={mode === 'scan' ? '2D LaserScan' : 'Click anywhere to send Nav2 goal'}
     />
   );
 }
