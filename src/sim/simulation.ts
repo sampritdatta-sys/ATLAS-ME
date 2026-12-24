@@ -36,6 +36,7 @@ export interface RobotState {
   scanCount: number;
   odomCount: number;
   imuCount: number;
+  totalDistance: number;
   lastScanTime: number;
   lastOdomTime: number;
   lastImuTime: number;
@@ -71,6 +72,7 @@ export interface TelemetrySnapshot {
   scanCount: number;
   odomCount: number;
   imuCount: number;
+  totalDistance: number;
   pidHistory: PidSample[];
 }
 
@@ -108,6 +110,7 @@ export function createInitialRobotState(world: WorldDefinition): RobotState {
     scanCount: 0,
     odomCount: 0,
     imuCount: 0,
+    totalDistance: 0,
     lastScanTime: -1,
     lastOdomTime: -1,
     lastImuTime: -1,
@@ -146,6 +149,7 @@ export function resetRobotState(
   state.scanCount = 0;
   state.odomCount = 0;
   state.imuCount = 0;
+  state.totalDistance = 0;
   state.lastScanTime = -1;
   state.lastOdomTime = -1;
   state.lastImuTime = -1;
@@ -472,6 +476,8 @@ export function stepSimulation(
     if (hit) collided = true;
   }
 
+  const stepDist = Math.hypot(nextX - state.x, nextY - state.y);
+  state.totalDistance += stepDist;
   state.x = nextX;
   state.y = nextY;
   state.yaw = nextYaw;
@@ -545,6 +551,7 @@ export function buildTelemetrySnapshot(state: RobotState): TelemetrySnapshot {
     scanCount: state.scanCount,
     odomCount: state.odomCount,
     imuCount: state.imuCount,
+    totalDistance: state.totalDistance,
     pidHistory: state.esp32.history.slice(-100),
   };
 }

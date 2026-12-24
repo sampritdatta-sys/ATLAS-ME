@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import standaloneSimPy from '../../python/atlas_start_finish_sim.py?raw';
 import {
   ATLAS_URDF,
   LIDAR_SPEC,
@@ -1157,6 +1158,12 @@ echo "  ros2 launch atlas_slam slam.launch.py use_sim_time:=false"
 - Raspberry Pi 5 (~8 W) + RPLIDAR (~2.5 W) + ESP32/IMU (~1 W) + 2 Motors average (~12–16 W)
 - Total ≈ 24–28 W → **~50–60 minutes** of continuous driving.
 `,
+    },
+    {
+      path: 'python/atlas_start_finish_sim.py',
+      language: 'python',
+      description: 'Standalone Python Start -> Finish simulation (no ROS 2 or Gazebo required)',
+      content: standaloneSimPy,
     },
   ];
 

@@ -220,10 +220,22 @@ export function computeNavCommand(
     return { vx: 0, wz: 0, reached: true, blockedFront: false };
   }
 
-  // Lookahead point ~0.38 m along the path
-  let target = goal;
-  const lookahead = 0.38;
+  // Pure pursuit lookahead: find closest waypoint first, then search forward
+  let closestIdx = 0;
+  let closestDistSq = Infinity;
   for (let i = 0; i < path.length; i++) {
+    const dx = path[i].x - robotX;
+    const dy = path[i].y - robotY;
+    const dSq = dx * dx + dy * dy;
+    if (dSq < closestDistSq) {
+      closestDistSq = dSq;
+      closestIdx = i;
+    }
+  }
+
+  let target = goal;
+  const lookahead = 0.42;
+  for (let i = closestIdx; i < path.length; i++) {
     const d = Math.hypot(path[i].x - robotX, path[i].y - robotY);
     if (d >= lookahead) {
       target = path[i];

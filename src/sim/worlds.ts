@@ -32,6 +32,8 @@ export interface WorldDefinition {
   spawnX: number;
   spawnY: number;
   spawnYaw: number;
+  defaultStart: { x: number; y: number; yaw: number };
+  defaultFinish: { x: number; y: number };
   boxes: BoxObstacle[];
   cylinders: CylinderObstacle[];
   sampleGoals: Array<{ x: number; y: number; label: string }>;
@@ -110,9 +112,11 @@ export const WORLDS: Record<WorldId, WorldDefinition> = {
     subtitle: 'atlas_world.sdf (6×6 m)',
     groundSize: 20,
     mapExtent: 7.0,
-    spawnX: 0,
-    spawnY: 0,
-    spawnYaw: 0,
+    spawnX: -2.0,
+    spawnY: -2.0,
+    spawnYaw: 0.78,
+    defaultStart: { x: -2.0, y: -2.0, yaw: 0.78 },
+    defaultFinish: { x: 2.0, y: 1.9 },
     boxes: ATLAS_ROOM_BOXES,
     cylinders: [
       { id: 'obs_cyl', x: -1.0, y: -1.0, z: 0.25, radius: 0.25, length: 0.5, color: 0x0d9488 },
@@ -130,9 +134,11 @@ export const WORLDS: Record<WorldId, WorldDefinition> = {
     subtitle: 'Pallet racks & aisles (10×8 m)',
     groundSize: 24,
     mapExtent: 11.2,
-    spawnX: 0,
-    spawnY: 0,
-    spawnYaw: 0,
+    spawnX: -4.0,
+    spawnY: -3.0,
+    spawnYaw: 0.4,
+    defaultStart: { x: -4.0, y: -3.0, yaw: 0.4 },
+    defaultFinish: { x: 4.1, y: 3.1 },
     boxes: WAREHOUSE_BOXES,
     cylinders: [
       { id: 'drum_1', x: -0.2, y: 3.1, z: 0.28, radius: 0.26, length: 0.56, color: 0x0369a1 },
@@ -152,9 +158,11 @@ export const WORLDS: Record<WorldId, WorldDefinition> = {
     subtitle: 'Hallway & patient rooms (11×7 m)',
     groundSize: 24,
     mapExtent: 12.2,
-    spawnX: -4.3,
+    spawnX: -4.5,
     spawnY: 0,
     spawnYaw: 0,
+    defaultStart: { x: -4.5, y: 0, yaw: 0 },
+    defaultFinish: { x: 4.6, y: 0.0 },
     boxes: HOSPITAL_BOXES,
     cylinders: [
       { id: 'stand_1', x: -2.6, y: 0.5, z: 0.28, radius: 0.18, length: 0.56, color: 0x0d9488 },
@@ -173,9 +181,11 @@ export const WORLDS: Record<WorldId, WorldDefinition> = {
     subtitle: 'Pillars, planters & kiosk (12×10 m)',
     groundSize: 26,
     mapExtent: 13.2,
-    spawnX: -4.2,
+    spawnX: -4.5,
     spawnY: 0,
     spawnYaw: 0,
+    defaultStart: { x: -4.5, y: 0, yaw: 0 },
+    defaultFinish: { x: 4.5, y: 0.0 },
     boxes: CAMPUS_BOXES,
     cylinders: [
       { id: 'fountain', x: 0, y: 0, z: 0.3, radius: 0.9, length: 0.6, color: 0x0ea5e9 },

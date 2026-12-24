@@ -26,6 +26,9 @@ export type CameraMode = 'orbit' | 'follow' | 'top';
 
 export interface ViewportOptions {
   world: WorldDefinition;
+  startPoint: Waypoint;
+  finishPoint: Waypoint;
+  runActive: boolean;
   dynamicObstacles: CylinderObstacle[];
   navPath: Waypoint[];
   navGoal: Waypoint | null;
@@ -701,6 +704,107 @@ export function AtlasViewport({
     goalMarker.visible = false;
     rosWorld.add(goalMarker);
 
+    // 3D Start Pad (emerald disc + ring + crisp canvas label)
+    const makePadTexture = (label: string, bg: string, fg: string, checkered = false) => {
+      const c = document.createElement('canvas');
+      c.width = 256;
+      c.height = 256;
+      const ctx = c.getContext('2d')!;
+      if (checkered) {
+        const s = 32;
+        for (let y = 0; y < 8; y++) {
+          for (let x = 0; x < 8; x++) {
+            ctx.fillStyle = (x + y) % 2 === 0 ? '#f8fafc' : '#0f172a';
+            ctx.fillRect(x * s, y * s, s, s);
+          }
+        }
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.88)';
+        ctx.fillRect(16, 96, 224, 64);
+      } else {
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, 256, 256);
+        ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+        ctx.lineWidth = 14;
+        ctx.strokeRect(14, 14, 228, 228);
+      }
+      ctx.fillStyle = fg;
+      ctx.font = 'bold 46px ui-sans-serif, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, 128, 130);
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.anisotropy = maxAniso;
+      return tex;
+    };
+
+    const startPadGroup = new THREE.Group();
+    const startTex = makePadTexture('START', '#059669', '#ecfdf5', false);
+    const startDisc = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.68, 0.68),
+      new THREE.MeshStandardMaterial({
+        map: startTex,
+        roughness: 0.7,
+        metalness: 0.1,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+      })
+    );
+    startDisc.position.z = 0.008;
+    startPadGroup.add(startDisc);
+    const startPostMat = new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.35, metalness: 0.4 });
+    for (const py of [-0.34, 0.34]) {
+      const p = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.28, 12), startPostMat);
+      p.rotation.x = Math.PI / 2;
+      p.position.set(0, py, 0.14);
+      p.castShadow = true;
+      startPadGroup.add(p);
+    }
+    rosWorld.add(startPadGroup);
+
+    // 3D Finish Pad + Arch Gate
+    const finishGateGroup = new THREE.Group();
+    const finishTex = makePadTexture('FINISH', '#f59e0b', '#0f172a', true);
+    const finishPad = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.72, 0.72),
+      new THREE.MeshStandardMaterial({
+        map: finishTex,
+        roughness: 0.65,
+        metalness: 0.1,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+      })
+    );
+    finishPad.position.z = 0.008;
+    finishGateGroup.add(finishPad);
+
+    const postMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.3, metalness: 0.8 });
+    const barMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.35, metalness: 0.3 });
+    for (const py of [-0.36, 0.36]) {
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.03, 0.72, 14), postMat);
+      post.rotation.x = Math.PI / 2;
+      post.position.set(0, py, 0.36);
+      post.castShadow = true;
+      finishGateGroup.add(post);
+    }
+    const crossbar = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.82, 0.11), barMat);
+    crossbar.position.set(0, 0, 0.72);
+    crossbar.castShadow = true;
+    finishGateGroup.add(crossbar);
+
+    const bannerTex = makePadTexture('FINISH', '#f59e0b', '#0f172a', false);
+    const bannerMat = new THREE.MeshBasicMaterial({ map: bannerTex });
+    const bannerPlaneF = new THREE.Mesh(new THREE.PlaneGeometry(0.62, 0.11), bannerMat);
+    bannerPlaneF.rotation.x = Math.PI / 2;
+    bannerPlaneF.rotation.y = Math.PI / 2;
+    bannerPlaneF.position.set(0.032, 0, 0.72);
+    finishGateGroup.add(bannerPlaneF);
+    const bannerPlaneB = bannerPlaneF.clone();
+    bannerPlaneB.rotation.y = -Math.PI / 2;
+    bannerPlaneB.position.set(-0.032, 0, 0.72);
+    finishGateGroup.add(bannerPlaneB);
+    rosWorld.add(finishGateGroup);
+
     let trailCount = 0;
     let lastTrailX = 999;
     let lastTrailY = 999;
@@ -861,6 +965,25 @@ export function AtlasViewport({
         }
       }
 
+      // Sync 3D Start Pad and Finish Gate positions
+      startPadGroup.position.set(opts.startPoint.x, opts.startPoint.y, 0);
+      finishGateGroup.position.set(opts.finishPoint.x, opts.finishPoint.y, 0);
+
+      // Manual drive arrival check when a Start->Finish run is active without Nav2
+      if (!opts.paused && opts.runActive && !opts.navGoal) {
+        const distFinish = Math.hypot(
+          state.x - opts.finishPoint.x,
+          state.y - opts.finishPoint.y
+        );
+        if (distFinish <= Math.max(0.28, opts.navConfig.goalTolerance + 0.08)) {
+          state.cmdVx = 0;
+          state.cmdWz = 0;
+          const hadCol = collidedDuringNav;
+          collidedDuringNav = false;
+          callbacksRef.current.onGoalReached(hadCol);
+        }
+      }
+
       _prevRobotPos.set(state.x, 0, -state.y);
 
       if (!opts.paused) {
@@ -872,7 +995,7 @@ export function AtlasViewport({
           opts.pidConfig,
           opts.watchdogTest
         );
-        if (state.colliding && opts.navGoal) {
+        if (state.colliding && (opts.navGoal || opts.runActive)) {
           collidedDuringNav = true;
         }
         if (didScan) {
@@ -973,6 +1096,11 @@ export function AtlasViewport({
       controls.dispose();
       disposeGroup(worldGroup);
       disposeGroup(dynamicGroup);
+      disposeGroup(startPadGroup);
+      disposeGroup(finishGateGroup);
+      startTex.dispose();
+      finishTex.dispose();
+      bannerTex.dispose();
       envTarget.dispose();
       wallTex.dispose();
       rayGeo.dispose();

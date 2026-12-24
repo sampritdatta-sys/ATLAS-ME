@@ -11,6 +11,7 @@ import {
   Copy,
   Cpu,
   Download,
+  Flag,
   MapPin,
   Package,
   Pause,
@@ -22,6 +23,7 @@ import {
   ShieldAlert,
   Square,
   Trash2,
+  Trophy,
 } from 'lucide-react';
 import {
   AtlasViewport,
@@ -100,13 +102,33 @@ export default function App() {
   );
   const [activeCommand, setActiveCommand] = useState<string | null>(null);
 
+  // Start & Finish course state
+  const [startPoint, setStartPoint] = useState<Waypoint>({
+    x: world.defaultStart.x,
+    y: world.defaultStart.y,
+  });
+  const [finishPoint, setFinishPoint] = useState<Waypoint>({
+    x: world.defaultFinish.x,
+    y: world.defaultFinish.y,
+  });
+  const [mapClickMode, setMapClickMode] = useState<'finish' | 'start'>('finish');
+  const [runActive, setRunActive] = useState(false);
+  const [runResult, setRunResult] = useState<{
+    timeSec: number;
+    distanceM: number;
+    collided: boolean;
+  } | null>(null);
+  const [bestTimes, setBestTimes] = useState<Partial<Record<WorldId, number>>>({});
+  const runStartTimeRef = useRef<number>(0);
+  const runStartDistRef = useRef<number>(0);
+
   // Nav2 & dynamic obstacles state
   const [dynamicObstacles, setDynamicObstacles] = useState<CylinderObstacle[]>([]);
   const [navConfig, setNavConfig] = useState<Nav2Config>(DEFAULT_NAV2_CONFIG);
   const [navGoal, setNavGoal] = useState<Waypoint | null>(null);
   const [navPath, setNavPath] = useState<Waypoint[]>([]);
   const [navMessage, setNavMessage] = useState<string>(
-    'Click map or pick a waypoint to drive autonomously'
+    'Click Start Auto Run or click the map to set Finish'
   );
   const [benchmarks, setBenchmarks] = useState<NavBenchmarkEntry[]>([]);
   const navStartTimeRef = useRef<number>(0);
@@ -214,14 +236,22 @@ export default function App() {
     activeHoldRef.current.clear();
     cancelNav();
     setWatchdogTest(false);
+    setRunActive(false);
+    setRunResult(null);
     setDynamicObstacles([]);
     resetRobotState(robotStateRef.current, world);
+    robotStateRef.current.x = startPoint.x;
+    robotStateRef.current.y = startPoint.y;
+    robotStateRef.current.yaw = Math.atan2(
+      finishPoint.y - startPoint.y,
+      finishPoint.x - startPoint.x
+    );
     occupancyGridRef.current.resize(world.mapExtent, 0.05);
     occupancyGridRef.current.integrateScan(robotStateRef.current);
     setActiveCommand(null);
-    setNavMessage('Reset to spawn pose');
+    setNavMessage('Ready at Start pad');
     setResetToken((t) => t + 1);
-  }, [cancelNav, clearPulseTimer, world]);
+  }, [cancelNav, clearPulseTimer, world, startPoint, finishPoint]);
 
   const handleSwitchWorld = useCallback(
     (nextId: WorldId) => {
@@ -230,20 +260,133 @@ export default function App() {
       activeHoldRef.current.clear();
       cancelNav();
       setWatchdogTest(false);
+      setRunActive(false);
+      setRunResult(null);
       setDynamicObstacles([]);
       setBenchmarks([]);
       setWorldId(nextId);
+      setStartPoint({ x: nextWorld.defaultStart.x, y: nextWorld.defaultStart.y });
+      setFinishPoint({ x: nextWorld.defaultFinish.x, y: nextWorld.defaultFinish.y });
       resetRobotState(robotStateRef.current, nextWorld);
       occupancyGridRef.current.resize(nextWorld.mapExtent, 0.05);
       occupancyGridRef.current.integrateScan(robotStateRef.current);
-      setNavMessage(`Loaded ${nextWorld.name} — click map to navigate`);
+      setNavMessage(`Loaded ${nextWorld.name} — ready for Start → Finish run`);
       setResetToken((t) => t + 1);
     },
     [cancelNav, clearPulseTimer]
   );
 
+  const startCourseRun = useCallback(
+    (autonomous: boolean) => {
+      clearPulseTimer();
+      activeHoldRef.current.clear();
+      setWatchdogTest(false);
+      setPaused(false);
+      setRunResult(null);
+
+      // Move robot cleanly to Start pad facing Finish
+      const st = robotStateRef.current;
+      st.x = startPoint.x;
+      st.y = startPoint.y;
+      st.yaw = Math.atan2(
+        finishPoint.y - startPoint.y,
+        finishPoint.x - startPoint.x
+      );
+      st.vx = 0;
+      st.wz = 0;
+      st.cmdVx = 0;
+      st.cmdWz = 0;
+      st.totalDistance = 0;
+      st.colliding = false;
+      st.lastCmdSimTime = st.simTime;
+      st.esp32.reset();
+
+      runStartTimeRef.current = st.simTime;
+      runStartDistRef.current = 0;
+      navStartTimeRef.current = st.simTime;
+      setResetToken((t) => t + 1);
+
+      if (autonomous) {
+        const path = planGlobalPath(
+          startPoint.x,
+          startPoint.y,
+          finishPoint.x,
+          finishPoint.y,
+          world,
+          dynamicObstacles,
+          navConfig.inflationRadius
+        );
+        if (!path) {
+          setRunActive(false);
+          setNavGoal(null);
+          setNavPath([]);
+          setNavMessage('Finish path blocked — move Start/Finish or clear obstacles');
+          return;
+        }
+        setFinishPoint(finishPoint);
+        setNavGoal(finishPoint);
+        setNavPath(path);
+        setRunActive(true);
+        setNavMessage('Autonomous run in progress: Start → Finish');
+      } else {
+        setNavGoal(null);
+        setNavPath([]);
+        setRunActive(true);
+        setNavMessage('Manual run started — drive to the Finish gate!');
+      }
+    },
+    [clearPulseTimer, startPoint, finishPoint, world, dynamicObstacles, navConfig.inflationRadius]
+  );
+
+  const handleMapClick = useCallback(
+    (pt: Waypoint) => {
+      if (mapClickMode === 'start') {
+        setStartPoint(pt);
+        setRunResult(null);
+        if (!runActive) {
+          robotStateRef.current.x = pt.x;
+          robotStateRef.current.y = pt.y;
+          robotStateRef.current.yaw = Math.atan2(
+            finishPoint.y - pt.y,
+            finishPoint.x - pt.x
+          );
+          setResetToken((t) => t + 1);
+        }
+        setNavMessage(`Start pad moved to (${pt.x.toFixed(1)}, ${pt.y.toFixed(1)})`);
+      } else {
+        setFinishPoint(pt);
+        setRunResult(null);
+        const st = robotStateRef.current;
+        setWatchdogTest(false);
+        const path = planGlobalPath(
+          st.x,
+          st.y,
+          pt.x,
+          pt.y,
+          world,
+          dynamicObstacles,
+          navConfig.inflationRadius
+        );
+        if (!path) {
+          setNavMessage('Finish blocked or too close to a wall — pick an open spot');
+          return;
+        }
+        setNavGoal(pt);
+        setNavPath(path);
+        setRunActive(true);
+        runStartTimeRef.current = st.simTime;
+        runStartDistRef.current = st.totalDistance;
+        navStartTimeRef.current = st.simTime;
+        setNavMessage(`Finish set to (${pt.x.toFixed(1)}, ${pt.y.toFixed(1)}) — driving!`);
+      }
+    },
+    [mapClickMode, runActive, finishPoint, world, dynamicObstacles, navConfig.inflationRadius]
+  );
+
   const sendNavGoal = useCallback(
     (goal: Waypoint) => {
+      setFinishPoint(goal);
+      setRunResult(null);
       const st = robotStateRef.current;
       setWatchdogTest(false);
       const path = planGlobalPath(
@@ -256,43 +399,65 @@ export default function App() {
         navConfig.inflationRadius
       );
       if (!path) {
-        setNavMessage('Goal blocked or too close to a wall — pick an open spot');
+        setNavMessage('Finish blocked or too close to a wall — pick an open spot');
         return;
       }
       setNavGoal(goal);
       setNavPath(path);
+      setRunActive(true);
+      runStartTimeRef.current = st.simTime;
+      runStartDistRef.current = st.totalDistance;
       navStartTimeRef.current = st.simTime;
-      setNavMessage(`Navigating to (${goal.x.toFixed(1)}, ${goal.y.toFixed(1)})`);
+      setNavMessage(`Navigating to Finish (${goal.x.toFixed(1)}, ${goal.y.toFixed(1)})`);
     },
     [world, dynamicObstacles, navConfig.inflationRadius]
   );
 
   const handleGoalReached = useCallback(
     (collidedDuringNav: boolean) => {
-      if (!navGoal) return;
-      const duration = Math.max(0.1, robotStateRef.current.simTime - navStartTimeRef.current);
+      const target = navGoal ?? finishPoint;
+      const st = robotStateRef.current;
+      const duration = Math.max(
+        0.1,
+        st.simTime - (runActive ? runStartTimeRef.current : navStartTimeRef.current)
+      );
+      const distanceM = Math.max(0, st.totalDistance - runStartDistRef.current);
       const result: NavBenchmarkEntry['result'] = collidedDuringNav
         ? 'collision'
         : 'reached';
+
       setBenchmarks((prev) => [
         {
           id: prev.length + 1,
-          goalX: navGoal.x,
-          goalY: navGoal.y,
+          goalX: target.x,
+          goalY: target.y,
           result,
           durationSec: duration,
         },
         ...prev,
       ]);
+
+      setRunActive(false);
+      setRunResult({ timeSec: duration, distanceM, collided: collidedDuringNav });
+      if (!collidedDuringNav) {
+        setBestTimes((prev) => {
+          const cur = prev[worldId];
+          if (cur === undefined || duration < cur) {
+            return { ...prev, [worldId]: duration };
+          }
+          return prev;
+        });
+      }
+
       setNavMessage(
         collidedDuringNav
-          ? `Reached (${navGoal.x.toFixed(1)}, ${navGoal.y.toFixed(1)}) with contact`
-          : `Reached (${navGoal.x.toFixed(1)}, ${navGoal.y.toFixed(1)}) in ${duration.toFixed(1)}s`
+          ? `Finished in ${duration.toFixed(1)}s (with contact)`
+          : `Finished cleanly in ${duration.toFixed(1)}s!`
       );
       setNavGoal(null);
       setNavPath([]);
     },
-    [navGoal]
+    [navGoal, finishPoint, runActive, worldId]
   );
 
   const handleNavBlocked = useCallback(() => {
@@ -472,6 +637,9 @@ export default function App() {
 
   const viewportOptions: ViewportOptions = {
     world,
+    startPoint,
+    finishPoint,
+    runActive,
     dynamicObstacles,
     navPath,
     navGoal,
@@ -551,6 +719,83 @@ export default function App() {
             )}
           </div>
         </div>
+      </div>
+
+      {/* Top-Right Start -> Finish Mission Bar */}
+      <div className="pointer-events-auto fixed top-4 right-4 z-20 flex flex-col gap-2 rounded-xl border border-slate-700/80 bg-slate-900/92 px-3.5 py-2.5 shadow-lg min-w-[235px]">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
+            <Flag className="h-3.5 w-3.5 text-amber-400" />
+            <span>Start → Finish</span>
+          </div>
+          {bestTimes[worldId] !== undefined && (
+            <span className="flex items-center gap-1 text-[10px] font-mono-num text-amber-300">
+              <Trophy className="h-3 w-3" />
+              {bestTimes[worldId]!.toFixed(1)}s
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          {!runActive ? (
+            <>
+              <button
+                type="button"
+                onClick={() => startCourseRun(true)}
+                className="flex-1 flex items-center justify-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 cursor-pointer"
+              >
+                <Play className="h-3 w-3 fill-current" />
+                Start Auto Run
+              </button>
+              <button
+                type="button"
+                onClick={() => startCourseRun(false)}
+                className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 cursor-pointer"
+              >
+                Manual
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="flex-1 flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-950/90 px-2.5 py-1 text-[11px] font-mono-num text-emerald-300">
+                <span>
+                  {Math.max(0, telemetry.simTime - runStartTimeRef.current).toFixed(1)}s
+                </span>
+                <span className="text-slate-500">·</span>
+                <span className="text-sky-300">
+                  {Math.max(0, telemetry.totalDistance - runStartDistRef.current).toFixed(2)}m
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setRunActive(false);
+                  handleStop();
+                }}
+                className="rounded-lg border border-rose-700 bg-rose-950/80 px-2.5 py-1 text-xs font-medium text-rose-300 hover:bg-rose-900 cursor-pointer"
+              >
+                Stop
+              </button>
+            </>
+          )}
+        </div>
+
+        {runResult && !runActive && (
+          <div
+            className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] font-mono-num ${
+              runResult.collided
+                ? 'border-amber-600/70 bg-amber-950/50 text-amber-200'
+                : 'border-emerald-600/70 bg-emerald-950/50 text-emerald-200'
+            }`}
+          >
+            <span className="font-semibold font-sans">
+              {runResult.collided ? 'Finished (Contact)' : 'Clean Finish!'}
+            </span>
+            <span>
+              {runResult.timeSec.toFixed(1)}s · {runResult.distanceM.toFixed(2)}m
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Collapsible Unified Bottom Control Dock */}
@@ -812,12 +1057,14 @@ export default function App() {
                       robotStateRef={robotStateRef}
                       occupancyGridRef={occupancyGridRef}
                       world={world}
+                      startPoint={startPoint}
+                      finishPoint={finishPoint}
                       dynamicObstacles={dynamicObstacles}
                       navPath={navPath}
                       navGoal={navGoal}
                       mode={radarMode}
                       scanTick={scanTick}
-                      onSelectGoal={sendNavGoal}
+                      onSelectGoal={handleMapClick}
                     />
                     <div className="flex gap-1">
                       {(
@@ -840,6 +1087,30 @@ export default function App() {
                           {m.label}
                         </button>
                       ))}
+                    </div>
+                    <div className="flex gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setMapClickMode('start')}
+                        className={`flex-1 rounded border py-0.5 text-[10px] font-medium cursor-pointer ${
+                          mapClickMode === 'start'
+                            ? 'border-emerald-500 bg-emerald-950/80 text-emerald-300'
+                            : 'border-slate-700 bg-slate-800 text-slate-400'
+                        }`}
+                      >
+                        Set Start (S)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMapClickMode('finish')}
+                        className={`flex-1 rounded border py-0.5 text-[10px] font-medium cursor-pointer ${
+                          mapClickMode === 'finish'
+                            ? 'border-amber-500 bg-amber-950/80 text-amber-300'
+                            : 'border-slate-700 bg-slate-800 text-slate-400'
+                        }`}
+                      >
+                        Set Finish (F)
+                      </button>
                     </div>
                   </div>
 
