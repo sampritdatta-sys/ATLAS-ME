@@ -15,7 +15,7 @@ export const DEFAULT_PID_CONFIG: PidConfig = {
   gearRatio: 30,
   encoderPpr: 11,
   watchdogMs: 500,
-  maxMotorRpm: 160,
+  maxMotorRpm: 150,
 };
 
 export interface PidSample {

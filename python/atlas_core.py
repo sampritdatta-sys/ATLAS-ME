@@ -508,9 +508,9 @@ def compute_nav_command(
         turn_dir = 1.0 if (fl + left) >= (fr + right) else -1.0
         return 0.0, turn_dir * 0.75, True
 
-    vx = 0.0 if abs(err) > 0.75 else max_speed * max(0.3, 1.0 - abs(err) / 0.85)
+    vx = 0.0 if abs(err) > 0.90 else max_speed * max(0.38, 1.0 - abs(err) / 1.05)
     if front < slow_dist:
-        vx *= max(0.2, (front - stop_dist) / (slow_dist - stop_dist))
+        vx *= max(0.25, (front - stop_dist) / (slow_dist - stop_dist))
     return vx, wz, False
 
 
@@ -523,27 +523,29 @@ def compute_follow_command(
     desired_distance: float,
     max_speed: float,
     sectors: Dict[str, float],
-    max_angular: float = 1.1,
+    max_angular: float = 1.55,
+    target_vx: float = 0.0,
+    target_vy: float = 0.0,
 ) -> Tuple[float, float, float, str]:
-    """Smooth person-following controller returning (vx, wz, distance, status)."""
+    """Smooth predictive person-following controller returning (vx, wz, distance, status)."""
     dx = target_x - robot_x
     dy = target_y - robot_y
     distance = math.hypot(dx, dy)
-    desired_yaw = math.atan2(dy, dx)
+    target_speed = math.hypot(target_vx, target_vy)
+
+    # Predictive look-ahead: aim slightly ahead of where a moving person is heading
+    # so ATLAS cuts corners smoothly instead of chasing old positions.
+    aim_x, aim_y = target_x, target_y
+    if target_speed > 0.04 and distance > desired_distance * 0.9:
+        lead_t = min(0.42, max(0.16, (distance - desired_distance) * 0.25 + 0.16))
+        aim_x = target_x + target_vx * lead_t
+        aim_y = target_y + target_vy * lead_t
+    desired_yaw = math.atan2(aim_y - robot_y, aim_x - robot_x)
     err = normalize_angle(desired_yaw - robot_yaw)
 
-    hold_band = 0.08
-    hard_stop = max(0.55, desired_distance * 0.68)
-    raw_wz = err * 2.2
-
-    if distance < hard_stop:
-        wz = 0.0 if abs(err) < 0.05 else max(-max_angular, min(max_angular, raw_wz))
-        back_speed = -min(max_speed * 0.65, max(0.10, (hard_stop - distance) * 0.8))
-        return back_speed, wz, distance, "backing"
-
-    if distance <= desired_distance + hold_band:
-        wz = 0.0 if abs(err) < 0.05 else max(-max_angular, min(max_angular, raw_wz))
-        return 0.0, wz, distance, "holding"
+    hold_band = 0.12
+    hard_stop = max(0.62, desired_distance * 0.78)
+    raw_wz = err * 2.8
 
     front = sectors["front"]
     fl = sectors["front_left"]
@@ -551,25 +553,120 @@ def compute_follow_command(
     left = sectors["left"]
     right = sectors["right"]
 
-    front_blocked = front < 0.34 and front < max(0.3, distance - 0.25)
+    # Exclude the tracked person's own body (radius 0.22m) from obstacle checks
+    person_margin = 0.38
+    obs_fl = fl if fl < distance - person_margin else 9.0
+    obs_fr = fr if fr < distance - person_margin else 9.0
+    obs_front = front if front < max(0.28, distance - person_margin) else 9.0
+
+    # Symmetric obstacle repulsion so narrow gaps stay centered
     avoid_bias = 0.0
-    if fl < 0.52 and fr >= 0.52:
-        avoid_bias = -0.45 * (1.0 - fl / 0.52)
-    elif fr < 0.52 and fl >= 0.52:
-        avoid_bias = 0.45 * (1.0 - fr / 0.52)
+    if obs_fr < 0.56:
+        avoid_bias += 0.65 * (1.0 - obs_fr / 0.56)
+    if obs_fl < 0.56:
+        avoid_bias -= 0.65 * (1.0 - obs_fl / 0.56)
+    if left < 0.32:
+        avoid_bias -= 0.30 * (1.0 - left / 0.32)
+    if right < 0.32:
+        avoid_bias += 0.30 * (1.0 - right / 0.32)
 
-    wz = max(-max_angular, min(max_angular, raw_wz + avoid_bias))
-    if front_blocked or distance < hard_stop:
-        turn_dir = 1.0 if (fl * 0.7 + left * 0.3) >= (fr * 0.7 + right * 0.3) else -1.0
-        return 0.0, (turn_dir * 0.75 if front_blocked else wz), distance, "avoiding"
+    wz = 0.0 if (abs(err) < 0.04 and abs(avoid_bias) < 0.05) else max(-max_angular, min(max_angular, raw_wz + avoid_bias))
 
-    if abs(err) > 0.85:
+    if distance < hard_stop:
+        direct_yaw = math.atan2(dy, dx)
+        direct_err = normalize_angle(direct_yaw - robot_yaw)
+        wz_hold = 0.0 if abs(direct_err) < 0.04 else max(-max_angular, min(max_angular, direct_err * 2.8))
+        rear = sectors.get("rear", 9.0)
+        if rear < 0.28:
+            return 0.0, wz_hold, distance, "holding"
+        back_speed = -min(max_speed * 0.75, max(0.16, (hard_stop - distance) * 1.4))
+        return back_speed, wz_hold, distance, "backing"
+
+    # Inside the comfort band: match the person's forward velocity component instead
+    # of jerky stop-go pulsing!
+    if distance <= desired_distance + hold_band:
+        if obs_front < 0.34:
+            return 0.0, wz, distance, "holding"
+        heading_proj = target_vx * math.cos(robot_yaw) + target_vy * math.sin(robot_yaw)
+        if target_speed > 0.04 and heading_proj > 0.02 and abs(err) < 0.95:
+            # Blend velocity matching smoothly so distance stays near desired_distance
+            gap_err = distance - desired_distance
+            cruise = heading_proj * max(0.45, 1.0 - abs(err) / 1.2) + gap_err * 0.55
+            vx = max(0.0, min(max_speed * 0.9, cruise))
+            return vx, wz, distance, "tracking"
+        return 0.0, wz, distance, "holding"
+
+    if obs_front < 0.34:
+        turn_dir = 1.0 if (fl * 0.65 + left * 0.35) >= (fr * 0.65 + right * 0.35) else -1.0
+        return 0.0, turn_dir * 0.95, distance, "avoiding"
+
+    if abs(err) > 1.20:
         return 0.0, wz, distance, "following"
 
-    dist_scale = min(1.0, max(0.28, (distance - desired_distance) / 0.85))
-    heading_scale = max(0.32, 1.0 - abs(err) / 0.95)
-    vx = max_speed * dist_scale * heading_scale
+    # Feedforward + proportional closing speed for tight, smooth gap control
+    heading_proj = max(0.0, target_vx * math.cos(robot_yaw) + target_vy * math.sin(robot_yaw))
+    gap_err = distance - desired_distance
+    dist_speed = min(max_speed, max(max_speed * 0.35, heading_proj * 0.85 + gap_err * 0.82))
+    heading_scale = max(0.48, 1.0 - abs(err) / 1.45)
+    vx = dist_speed * heading_scale
+    if obs_front < 0.60:
+        vx *= max(0.32, (obs_front - 0.34) / 0.26)
     return vx, wz, distance, "following"
+
+
+def compute_search_step_command(
+    robot_x: float,
+    robot_y: float,
+    robot_yaw: float,
+    goal_x: float,
+    goal_y: float,
+    sectors: Dict[str, float],
+    wander_angle: float,
+    max_speed: float,
+    max_angular: float = 1.25,
+) -> Tuple[float, float, bool]:
+    """Collision-free exploratory/random-step controller used when A* has no path yet."""
+    front = sectors["front"]
+    fl = sectors["front_left"]
+    fr = sectors["front_right"]
+    left = sectors["left"]
+    right = sectors["right"]
+    rear = sectors.get("rear", 9.0)
+
+    # Blend the current random wander heading gently toward the goal direction
+    goal_yaw = math.atan2(goal_y - robot_y, goal_x - robot_x)
+    goal_delta = normalize_angle(goal_yaw - wander_angle)
+    desired_yaw = normalize_angle(wander_angle + goal_delta * 0.25)
+    err = normalize_angle(desired_yaw - robot_yaw)
+
+    avoid_bias = 0.0
+    if fr < 0.62:
+        avoid_bias += 0.95 * (1.0 - fr / 0.62)
+    if fl < 0.62:
+        avoid_bias -= 0.95 * (1.0 - fl / 0.62)
+    if right < 0.36:
+        avoid_bias += 0.45 * (1.0 - right / 0.36)
+    if left < 0.36:
+        avoid_bias -= 0.45 * (1.0 - left / 0.36)
+
+    # Tight box-in escape: reverse gently if clear behind
+    if front < 0.26 and fl < 0.34 and fr < 0.34:
+        turn_dir = 1.0 if (fl + left) >= (fr + right) else -1.0
+        vx = -min(0.14, max_speed * 0.4) if rear > 0.38 else 0.0
+        return vx, turn_dir * 1.0, True
+
+    if front < 0.38:
+        turn_dir = 1.0 if (fl * 0.65 + left * 0.35) >= (fr * 0.65 + right * 0.35) else -1.0
+        return 0.0, turn_dir * 0.95, True
+
+    wz = max(-max_angular, min(max_angular, err * 1.7 + avoid_bias))
+    if abs(err) > 1.05:
+        return 0.0, wz, False
+
+    vx = max_speed * 0.85 * max(0.35, 1.0 - abs(err) / 1.25)
+    if front < 0.68:
+        vx *= max(0.28, (front - 0.38) / 0.30)
+    return vx, wz, False
 
 
 @dataclass
@@ -588,7 +685,7 @@ class Esp32PidSim:
     kp: float = 1.8
     ki: float = 2.6
     kd: float = 0.06
-    gear_ratio: float = 45.0
+    gear_ratio: float = 30.0
     encoder_ppr: int = 11
     watchdog_ms: float = 500.0
     max_rpm: float = 150.0

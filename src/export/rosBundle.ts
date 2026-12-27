@@ -4,8 +4,16 @@ import atlasWorldsPy from '../../python/atlas_worlds.py?raw';
 import atlasCharacterPy from '../../python/atlas_character.py?raw';
 import atlasCorePy from '../../python/atlas_core.py?raw';
 import atlasAppPy from '../../python/atlas_app.py?raw';
+import atlas3dPy from '../../python/atlas_3d.py?raw';
+import runAtlasBat from '../../run_atlas.bat?raw';
+import runAtlasSh from '../../run_atlas.sh?raw';
+import runAtlas3dBat from '../../run_atlas_3d.bat?raw';
+import runAtlas3dSh from '../../run_atlas_3d.sh?raw';
 import pythonReadmeMd from '../../python/README.md?raw';
 import pythonReqsTxt from '../../python/requirements.txt?raw';
+import wanderSearchNodePy from '../../hardware/ros2_nodes/wander_search_node.py?raw';
+import lidarFollowNodePy from '../../hardware/ros2_nodes/lidar_follow_node.py?raw';
+import wiringGuideMd from '../../hardware/WIRING_AND_SETUP.md?raw';
 import {
   ATLAS_URDF,
   LIDAR_SPEC,
@@ -630,6 +638,7 @@ def generate_launch_description():
     use_fake_esp32 = LaunchConfiguration('use_fake_esp32')
     lidar_port = LaunchConfiguration('lidar_port')
     esp32_port = LaunchConfiguration('esp32_port')
+    use_imu_yaw = LaunchConfiguration('use_imu_yaw')
 
     robot_description = xacro.process_file(
         os.path.join(desc_pkg, 'urdf', 'atlas.urdf.xacro')
@@ -639,6 +648,7 @@ def generate_launch_description():
         DeclareLaunchArgument('use_fake_esp32', default_value='false'),
         DeclareLaunchArgument('lidar_port', default_value='/dev/ttyUSB0'),
         DeclareLaunchArgument('esp32_port', default_value='/dev/ttyUSB1'),
+        DeclareLaunchArgument('use_imu_yaw', default_value='true'),
 
         Node(
             package='robot_state_publisher',
@@ -666,7 +676,12 @@ def generate_launch_description():
             executable='esp32_serial_bridge',
             output='screen',
             condition=UnlessCondition(use_fake_esp32),
-            parameters=[{'serial_port': esp32_port, 'baudrate': 115200}],
+            parameters=[{
+                'serial_port': esp32_port,
+                'baudrate': 115200,
+                'use_imu_yaw': use_imu_yaw,
+                'imu_yaw_alpha': 0.85,
+            }],
         ),
 
         # Fake ESP32 for hardware-free Pi 5 testing
@@ -675,6 +690,35 @@ def generate_launch_description():
             executable='fake_esp32_node',
             output='screen',
             condition=IfCondition(use_fake_esp32),
+        ),
+    ])
+`,
+    },
+    {
+      path: 'atlas_navigation/launch/real_robot_nav.launch.py',
+      language: 'python',
+      description: 'Launches Nav2 stack on Raspberry Pi 5 using ATLAS real-hardware parameters',
+      content: `import os
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import IncludeLaunchDescription
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+
+
+def generate_launch_description():
+    nav_pkg = get_package_share_directory('atlas_navigation')
+    nav2_pkg = get_package_share_directory('nav2_bringup')
+    params_file = os.path.join(nav_pkg, 'config', 'nav2_params.yaml')
+
+    return LaunchDescription([
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(
+                os.path.join(nav2_pkg, 'launch', 'navigation_launch.py')
+            ),
+            launch_arguments={
+                'use_sim_time': 'false',
+                'params_file': params_file,
+            }.items(),
         ),
     ])
 `,
@@ -727,6 +771,8 @@ setup(
         'console_scripts': [
             'fake_esp32_node = atlas_firmware_test.fake_esp32_node:main',
             'esp32_serial_bridge = atlas_firmware_test.esp32_serial_bridge:main',
+            'wander_search_node = atlas_firmware_test.wander_search_node:main',
+            'lidar_follow_node = atlas_firmware_test.lidar_follow_node:main',
         ],
     },
 )
@@ -842,7 +888,7 @@ if __name__ == '__main__':
     {
       path: 'atlas_firmware_test/atlas_firmware_test/esp32_serial_bridge.py',
       language: 'python',
-      description: 'Real USB serial bridge between Raspberry Pi 5 ROS 2 and ESP32 firmware',
+      description: 'Real USB serial bridge with MPU6050 gyro Z + encoder yaw fusion',
       content: `#!/usr/bin/env python3
 """
 Serial protocol (115200 baud, newline-terminated CSV):
@@ -869,8 +915,12 @@ class Esp32SerialBridge(Node):
         super().__init__('esp32_serial_bridge')
         self.declare_parameter('serial_port', '/dev/ttyUSB1')
         self.declare_parameter('baudrate', 115200)
+        self.declare_parameter('use_imu_yaw', True)
+        self.declare_parameter('imu_yaw_alpha', 0.85)
         port = self.get_parameter('serial_port').value
         baud = self.get_parameter('baudrate').value
+        self.use_imu_yaw = bool(self.get_parameter('use_imu_yaw').value)
+        self.imu_alpha = max(0.0, min(1.0, float(self.get_parameter('imu_yaw_alpha').value)))
 
         self.ser = serial.Serial(port, baud, timeout=0.05)
         self.sub = self.create_subscription(Twist, '/cmd_vel', self.on_cmd_vel, 10)
@@ -886,22 +936,33 @@ class Esp32SerialBridge(Node):
         self.last_time = self.get_clock().now()
 
         self.create_timer(0.02, self.read_serial)
-        self.get_logger().info(f'Connected to ESP32 on {port} @ {baud}')
+        self.get_logger().info(
+            f'Connected to ESP32 on {port} @ {baud} (use_imu_yaw={self.use_imu_yaw})'
+        )
 
     def on_cmd_vel(self, msg: Twist):
         line = f'V,{msg.linear.x:.4f},{msg.angular.z:.4f}\\n'
-        self.ser.write(line.encode('ascii'))
+        try:
+            self.ser.write(line.encode('ascii'))
+        except serial.SerialException as exc:
+            self.get_logger().warn(f'Serial write error: {exc}')
 
     def read_serial(self):
         while self.ser.in_waiting:
             raw = self.ser.readline().decode('ascii', errors='ignore').strip()
+            if raw.startswith('# '):
+                self.get_logger().info(f'ESP32: {raw[2:]}')
+                continue
             if not raw.startswith('O,'):
                 continue
             parts = raw.split(',')
             if len(parts) < 4:
                 continue
-            ticks_l, ticks_r = int(parts[1]), int(parts[2])
-            gyro_z = float(parts[3])
+            try:
+                ticks_l, ticks_r = int(parts[1]), int(parts[2])
+                gyro_z = float(parts[3])
+            except ValueError:
+                continue
 
             now = self.get_clock().now()
             dt = max(1e-4, (now - self.last_time).nanoseconds * 1e-9)
@@ -916,7 +977,12 @@ class Esp32SerialBridge(Node):
             self.prev_l, self.prev_r = ticks_l, ticks_r
 
             dist = 0.5 * (dr + dl)
-            d_yaw = (dr - dl) / WHEEL_SEPARATION
+            d_yaw_enc = (dr - dl) / WHEEL_SEPARATION
+            if self.use_imu_yaw and abs(gyro_z) > 1e-4:
+                d_yaw = self.imu_alpha * (gyro_z * dt) + (1.0 - self.imu_alpha) * d_yaw_enc
+            else:
+                d_yaw = d_yaw_enc
+
             self.x += dist * math.cos(self.yaw + 0.5 * d_yaw)
             self.y += dist * math.sin(self.yaw + 0.5 * d_yaw)
             self.yaw += d_yaw
@@ -933,8 +999,13 @@ class Esp32SerialBridge(Node):
             odom.pose.pose.position.y = self.y
             odom.pose.pose.orientation.z = qz
             odom.pose.pose.orientation.w = qw
+            odom.pose.covariance[0] = 0.02
+            odom.pose.covariance[7] = 0.02
+            odom.pose.covariance[35] = 0.04
             odom.twist.twist.linear.x = dist / dt
             odom.twist.twist.angular.z = d_yaw / dt
+            odom.twist.covariance[0] = 0.04
+            odom.twist.covariance[35] = 0.06
             self.odom_pub.publish(odom)
 
             imu = Imu()
@@ -943,6 +1014,7 @@ class Esp32SerialBridge(Node):
             imu.orientation.z = qz
             imu.orientation.w = qw
             imu.angular_velocity.z = gyro_z
+            imu.angular_velocity_covariance[8] = 0.01
             self.imu_pub.publish(imu)
 
             t = TransformStamped()
@@ -961,8 +1033,14 @@ def main():
     node = Esp32SerialBridge()
     try:
         rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
     finally:
-        node.ser.close()
+        try:
+            node.ser.write(b'V,0.0,0.0\\n')
+            node.ser.close()
+        except Exception:
+            pass
         node.destroy_node()
         rclpy.shutdown()
 
@@ -972,18 +1050,43 @@ if __name__ == '__main__':
 `,
     },
     {
+      path: 'atlas_firmware_test/atlas_firmware_test/wander_search_node.py',
+      language: 'python',
+      description: 'Collision-free lidar exploratory search node for real Pi 5 hardware',
+      content: wanderSearchNodePy,
+    },
+    {
+      path: 'atlas_firmware_test/atlas_firmware_test/lidar_follow_node.py',
+      language: 'python',
+      description: 'RPLIDAR A1M8 cluster-tracking person follower node for real Pi 5 hardware',
+      content: lidarFollowNodePy,
+    },
+    {
       path: 'atlas_firmware_test/firmware/esp32_pid_cytron.ino',
       language: 'cpp',
-      description: 'Real ESP32 + Cytron MDD10A Arduino sketch using your tuned PID & watchdog',
-      content: `// ATLAS ESP32 Motor PID Firmware (Cytron MDD10A + Quadrature Encoders)
-// Exported directly from ATLAS Simulation with your tuned parameters.
-// WARNING: Verify encoders output 3.3V logic (use level shifter if 5V!).
+      description: 'ESP32 + Cytron MDD10A + 4x Quadrature Encoders + MPU6050 IMU firmware (your tuned PID)',
+      content: `// ATLAS ESP32 Motor PID + MPU6050 IMU Firmware
+// Configured for your exact hardware:
+//   Cytron MDD10A + 2x 12V geared motors w/ encoders + MPU6050 IMU (I2C) + 3S LiPo
+//   Exported directly from ATLAS Simulation with your tuned parameters.
+//
+// WARNING: ESP32 GPIO is 3.3V logic — use voltage dividers/level shifter if encoders output 5V!
+// All 4 encoder pins (32, 33, 18, 19) support internal INPUT_PULLUP + hardware interrupts.
 
+#include <Wire.h>
+
+// Default profile: Amazon India standard JGB37-520 12V (1:30, 11 PPR Hall encoder, 3.3V-5V)
+//                  + 65 mm rubber wheels + 220 mm track width (1320 ticks/rev @ 4x).
 const float WHEEL_RADIUS = ${ATLAS_URDF.wheelR}f;
 const float WHEEL_SEPARATION = ${ATLAS_URDF.wheelSeparation}f;
 const float GEAR_RATIO = ${pid.gearRatio}.0f;
 const float ENCODER_PPR = ${pid.encoderPpr}.0f;
-const float TICKS_PER_WHEEL_REV = ENCODER_PPR * GEAR_RATIO * 4.0f;
+const float TICKS_PER_WHEEL_REV = ENCODER_PPR * GEAR_RATIO * 4.0f;  // true 4x quadrature
+
+const bool INVERT_LEFT_MOTOR = false;
+const bool INVERT_RIGHT_MOTOR = false;
+const bool INVERT_LEFT_ENC = false;
+const bool INVERT_RIGHT_ENC = false;
 
 // Tuned PID gains
 const float KP = ${pid.kp.toFixed(3)}f;
@@ -991,9 +1094,13 @@ const float KI = ${pid.ki.toFixed(3)}f;
 const float KD = ${pid.kd.toFixed(3)}f;
 const unsigned long WATCHDOG_MS = ${pid.watchdogMs};
 
-// Pin assignments (adjust to match your wiring)
+// Pin assignments (all encoder pins support INPUT_PULLUP — avoids GPIOs 34/35!)
 const int L_PWM = 25, L_DIR = 26, L_ENC_A = 32, L_ENC_B = 33;
-const int R_PWM = 27, R_DIR = 14, R_ENC_A = 34, R_ENC_B = 35;
+const int R_PWM = 27, R_DIR = 14, R_ENC_A = 18, R_ENC_B = 19;
+const int I2C_SDA = 21, I2C_SCL = 22;
+const uint8_t MPU_ADDR = 0x68;
+const float GYRO_LSB_PER_DPS = 131.0f;
+const float DEG_TO_RAD_F = 0.0174532925f;
 
 volatile long leftTicks = 0;
 volatile long rightTicks = 0;
@@ -1005,39 +1112,109 @@ float targetRightRad = 0.0f;
 float intL = 0.0f, prevErrL = 0.0f;
 float intR = 0.0f, prevErrR = 0.0f;
 
+bool imuPresent = false;
+float gyroZBiasRad = 0.0f;
+float latestGyroZ = 0.0f;
+
 unsigned long lastCmdMs = 0;
 unsigned long lastLoopMs = 0;
 unsigned long lastPubMs = 0;
 
-void IRAM_ATTR isrLeft() {
-  leftTicks += (digitalRead(L_ENC_A) == digitalRead(L_ENC_B)) ? 1 : -1;
+void IRAM_ATTR isrLeftA() {
+  long d = (digitalRead(L_ENC_A) == digitalRead(L_ENC_B)) ? 1 : -1;
+  leftTicks += INVERT_LEFT_ENC ? -d : d;
 }
-void IRAM_ATTR isrRight() {
-  rightTicks += (digitalRead(R_ENC_A) == digitalRead(R_ENC_B)) ? -1 : 1;
+void IRAM_ATTR isrLeftB() {
+  long d = (digitalRead(L_ENC_A) != digitalRead(L_ENC_B)) ? 1 : -1;
+  leftTicks += INVERT_LEFT_ENC ? -d : d;
+}
+void IRAM_ATTR isrRightA() {
+  long d = (digitalRead(R_ENC_A) == digitalRead(R_ENC_B)) ? -1 : 1;
+  rightTicks += INVERT_RIGHT_ENC ? -d : d;
+}
+void IRAM_ATTR isrRightB() {
+  long d = (digitalRead(R_ENC_A) != digitalRead(R_ENC_B)) ? -1 : 1;
+  rightTicks += INVERT_RIGHT_ENC ? -d : d;
 }
 
-void setMotor(int pwmPin, int dirPin, float cmd) {
-  int pwm = constrain((int)fabs(cmd), 0, 255);
-  digitalWrite(dirPin, cmd >= 0 ? HIGH : LOW);
+bool mpuWriteReg(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  return (Wire.endTransmission() == 0);
+}
+
+bool mpuReadGyroZRaw(int16_t &outRaw) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x47);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(MPU_ADDR, (uint8_t)2) != 2) return false;
+  outRaw = (int16_t)((Wire.read() << 8) | Wire.read());
+  return true;
+}
+
+void initImu() {
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(400000);
+  if (!mpuWriteReg(0x6B, 0x00)) {
+    imuPresent = false;
+    Serial.println("# WARN: MPU6050 not detected on I2C (0x68); using 0.0 gyro Z");
+    return;
+  }
+  mpuWriteReg(0x1B, 0x00);
+  mpuWriteReg(0x1A, 0x03);
+  delay(60);
+  long sum = 0; int okCount = 0;
+  for (int i = 0; i < 200; i++) {
+    int16_t raw = 0;
+    if (mpuReadGyroZRaw(raw)) { sum += raw; okCount++; }
+    delay(4);
+  }
+  if (okCount > 20) {
+    gyroZBiasRad = ((float)sum / (float)okCount / GYRO_LSB_PER_DPS) * DEG_TO_RAD_F;
+    imuPresent = true;
+    Serial.print("# INFO: MPU6050 ready, gyroZ_bias_rad=");
+    Serial.println(gyroZBiasRad, 5);
+  }
+}
+
+float readGyroZRad() {
+  if (!imuPresent) return 0.0f;
+  int16_t raw = 0;
+  if (!mpuReadGyroZRaw(raw)) return latestGyroZ;
+  float gz = (raw / GYRO_LSB_PER_DPS) * DEG_TO_RAD_F - gyroZBiasRad;
+  return (fabs(gz) < 0.008f) ? 0.0f : gz;
+}
+
+void setMotor(int pwmPin, int dirPin, float cmd, bool invert) {
+  float signedCmd = invert ? -cmd : cmd;
+  int pwm = constrain((int)fabs(signedCmd), 0, 255);
+  digitalWrite(dirPin, signedCmd >= 0.0f ? HIGH : LOW);
   analogWrite(pwmPin, pwm);
 }
 
 void setup() {
   Serial.begin(115200);
+  Serial.setTimeout(25);
   pinMode(L_PWM, OUTPUT); pinMode(L_DIR, OUTPUT);
   pinMode(R_PWM, OUTPUT); pinMode(R_DIR, OUTPUT);
+  setMotor(L_PWM, L_DIR, 0, INVERT_LEFT_MOTOR);
+  setMotor(R_PWM, R_DIR, 0, INVERT_RIGHT_MOTOR);
   pinMode(L_ENC_A, INPUT_PULLUP); pinMode(L_ENC_B, INPUT_PULLUP);
   pinMode(R_ENC_A, INPUT_PULLUP); pinMode(R_ENC_B, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(L_ENC_A), isrLeft, CHANGE);
-  attachInterrupt(digitalPinToInterrupt(R_ENC_A), isrRight, CHANGE);
-  lastLoopMs = millis();
-  lastCmdMs = millis();
+  attachInterrupt(digitalPinToInterrupt(L_ENC_A), isrLeftA, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(L_ENC_B), isrLeftB, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(R_ENC_A), isrRightA, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(R_ENC_B), isrRightB, CHANGE);
+  initImu();
+  lastLoopMs = millis(); lastPubMs = lastLoopMs; lastCmdMs = lastLoopMs;
+  Serial.println("# INFO: ATLAS ESP32 firmware ready");
 }
 
 void loop() {
-  // Parse V,<linear_x>,<angular_z>
-  if (Serial.available()) {
+  while (Serial.available()) {
     String line = Serial.readStringUntil('\\n');
+    line.trim();
     if (line.startsWith("V,")) {
       int c1 = line.indexOf(',');
       int c2 = line.indexOf(',', c1 + 1);
@@ -1048,6 +1225,10 @@ void loop() {
         targetRightRad = (vx + wz * WHEEL_SEPARATION * 0.5f) / WHEEL_RADIUS;
         lastCmdMs = millis();
       }
+    } else if (line == "R") {
+      noInterrupts(); leftTicks = 0; rightTicks = 0; interrupts();
+      prevLeftTicks = 0; prevRightTicks = 0;
+      intL = 0; intR = 0; prevErrL = 0; prevErrR = 0;
     }
   }
 
@@ -1055,18 +1236,17 @@ void loop() {
   if (now - lastLoopMs >= 20) {
     float dt = (now - lastLoopMs) / 1000.0f;
     lastLoopMs = now;
-
-    long tl = leftTicks;
-    long tr = rightTicks;
+    long tl, tr;
+    noInterrupts(); tl = leftTicks; tr = rightTicks; interrupts();
     float measL = ((tl - prevLeftTicks) / TICKS_PER_WHEEL_REV) * TWO_PI / dt;
     float measR = ((tr - prevRightTicks) / TICKS_PER_WHEEL_REV) * TWO_PI / dt;
-    prevLeftTicks = tl;
-    prevRightTicks = tr;
+    prevLeftTicks = tl; prevRightTicks = tr;
+    latestGyroZ = readGyroZRad();
 
-    if (now - lastCmdMs > WATCHDOG_MS) {
+    if (now - lastCmdMs > WATCHDOG_MS || (fabs(targetLeftRad) < 0.05f && fabs(targetRightRad) < 0.05f)) {
       intL = 0; intR = 0; prevErrL = 0; prevErrR = 0;
-      setMotor(L_PWM, L_DIR, 0);
-      setMotor(R_PWM, R_DIR, 0);
+      setMotor(L_PWM, L_DIR, 0, INVERT_LEFT_MOTOR);
+      setMotor(R_PWM, R_DIR, 0, INVERT_RIGHT_MOTOR);
     } else {
       float errL = targetLeftRad - measL;
       float errR = targetRightRad - measR;
@@ -1075,21 +1255,19 @@ void loop() {
       float derL = (errL - prevErrL) / dt;
       float derR = (errR - prevErrR) / dt;
       prevErrL = errL; prevErrR = errR;
-
-      float pwmL = (KP * errL + KI * intL + KD * derL) * 18.0f;
-      float pwmR = (KP * errR + KI * intR + KD * derR) * 18.0f;
-      setMotor(L_PWM, L_DIR, pwmL);
-      setMotor(R_PWM, R_DIR, pwmR);
+      setMotor(L_PWM, L_DIR, (KP * errL + KI * intL + KD * derL) * 18.0f, INVERT_LEFT_MOTOR);
+      setMotor(R_PWM, R_DIR, (KP * errR + KI * intR + KD * derR) * 18.0f, INVERT_RIGHT_MOTOR);
     }
   }
 
   if (now - lastPubMs >= 33) {
     lastPubMs = now;
+    long tl, tr;
+    noInterrupts(); tl = leftTicks; tr = rightTicks; interrupts();
     Serial.print("O,");
-    Serial.print(leftTicks);
-    Serial.print(",");
-    Serial.print(rightTicks);
-    Serial.println(",0.0"); // Replace with MPU6050 gyro Z rad/s
+    Serial.print(tl); Serial.print(",");
+    Serial.print(tr); Serial.print(",");
+    Serial.println(latestGyroZ, 4);
   }
 }
 `,
@@ -1097,7 +1275,7 @@ void loop() {
     {
       path: 'pi5_setup.sh',
       language: 'bash',
-      description: 'One-shot Raspberry Pi 5 (Ubuntu 24.04 + ROS 2 Jazzy) installer & colcon build script',
+      description: 'One-shot Raspberry Pi 5 (Ubuntu 24.04 + ROS 2 Jazzy) installer, dialout permissions & colcon build',
       content: `#!/usr/bin/env bash
 set -e
 
@@ -1110,9 +1288,13 @@ sudo apt install -y \\
   ros-jazzy-navigation2 \\
   ros-jazzy-nav2-bringup \\
   ros-jazzy-rplidar-ros \\
+  ros-jazzy-teleop-twist-keyboard \\
   ros-jazzy-tf2-ros \\
   python3-serial \\
   python3-colcon-common-extensions
+
+# Allow USB serial access to RPLIDAR (/dev/ttyUSB0) and ESP32 (/dev/ttyUSB1)
+sudo usermod -aG dialout "$USER"
 
 mkdir -p ~/atlas_ws/src
 cp -r atlas_description atlas_slam atlas_navigation atlas_firmware_test ~/atlas_ws/src/
@@ -1121,48 +1303,33 @@ source /opt/ros/jazzy/setup.bash
 cd ~/atlas_ws
 colcon build --symlink-install
 
-echo "source ~/atlas_ws/install/setup.bash" >> ~/.bashrc
+grep -qxF 'source ~/atlas_ws/install/setup.bash' ~/.bashrc || echo "source ~/atlas_ws/install/setup.bash" >> ~/.bashrc
 echo ""
-echo "Done! Test without hardware first:"
-echo "  ros2 launch atlas_navigation real_robot_bringup.launch.py use_fake_esp32:=true"
-echo "Then with real hardware:"
-echo "  ros2 launch atlas_navigation real_robot_bringup.launch.py lidar_port:=/dev/ttyUSB0 esp32_port:=/dev/ttyUSB1"
-echo "Start SLAM:"
-echo "  ros2 launch atlas_slam slam.launch.py use_sim_time:=false"
+echo "Done! Log out & back in once for USB dialout permissions."
+echo "1. Bring up real hardware (RPLIDAR A1M8 + ESP32 + MPU6050 fusion):"
+echo "   ros2 launch atlas_navigation real_robot_bringup.launch.py lidar_port:=/dev/ttyUSB0 esp32_port:=/dev/ttyUSB1"
+echo "2. Start live SLAM mapping:"
+echo "   ros2 launch atlas_slam slam.launch.py use_sim_time:=false"
+echo "3. Start Nav2 autonomous navigation:"
+echo "   ros2 launch atlas_navigation real_robot_nav.launch.py"
+echo "4. Or run collision-free wandering / lidar person follow:"
+echo "   ros2 run atlas_firmware_test wander_search_node"
+echo "   ros2 run atlas_firmware_test lidar_follow_node"
 `,
     },
     {
       path: 'HARDWARE_CHECKLIST.md',
       language: 'markdown',
-      description: 'Person 5 wiring, voltage safety & battery checklist from WORK',
-      content: `# ATLAS Hardware Integration Checklist
+      description: 'Complete wiring, calibration & ROS 2 setup guide for your exact parts list',
+      content: `${wiringGuideMd}
 
-## 1. Power & Safety
-- 3S LiPo (11.1V, ~24 Wh) → **10A inline fuse** → **Main power switch**
-- Branch A: Battery → **5V/5A Buck Converter** → Raspberry Pi 5
-- Branch B: Battery → **Cytron MDD10A** motor driver power input
-- Add a **LiPo low-voltage alarm** (never discharge below 3.3V/cell)
-- Never charge LiPo unattended; balance-charge only.
-
-## 2. Logic & USB Connections
-- **ESP32 uses 3.3V GPIO** — verify encoder signal voltage (use a level shifter/voltage divider if 5V!)
-- ESP32 PWM/DIR → Cytron MDD10A (two signals per motor)
-- Encoders A/B → ESP32 interrupt pins
-- MPU6050 IMU → ESP32 I2C (3.3V, SDA/SCL)
-- **RPLIDAR A1M8** → Raspberry Pi 5 via USB (\`/dev/ttyUSB0\`)
-- **ESP32** → Raspberry Pi 5 via USB (\`/dev/ttyUSB1\`)
-
-## 3. Configured Software Parameters
+## Current Exported Software Parameters
 - Chassis Body: ${ATLAS_URDF.bodyX} × ${ATLAS_URDF.bodyY} × ${ATLAS_URDF.bodyZ} m
 - Wheel Radius: ${ATLAS_URDF.wheelR} m · Wheel Separation: ${ATLAS_URDF.wheelSeparation} m
 - Nav2 Max Speed: ${nav.maxLinearSpeed.toFixed(2)} m/s · Inflation: ${nav.inflationRadius.toFixed(2)} m
 - ESP32 PID: Kp=${pid.kp.toFixed(2)}, Ki=${pid.ki.toFixed(2)}, Kd=${pid.kd.toFixed(2)}
-- Motor Gear Ratio: ${pid.gearRatio}:1 · Encoder PPR: ${pid.encoderPpr} (${ticksPerRev} ticks/rev)
+- Motor Gear Ratio: ${pid.gearRatio}:1 · Encoder PPR: ${pid.encoderPpr} (${ticksPerRev} ticks/rev @ 4x)
 - Watchdog Timeout: ${pid.watchdogMs} ms
-
-## 4. Estimated Battery Life (24 Wh 3S LiPo)
-- Raspberry Pi 5 (~8 W) + RPLIDAR (~2.5 W) + ESP32/IMU (~1 W) + 2 Motors average (~12–16 W)
-- Total ≈ 24–28 W → **~50–60 minutes** of continuous driving.
 `,
     },
     {
@@ -1174,8 +1341,38 @@ echo "  ros2 launch atlas_slam slam.launch.py use_sim_time:=false"
     {
       path: 'python/atlas_app.py',
       language: 'python',
-      description: 'Native Python Tkinter desktop application (no browser required)',
+      description: 'Native Python 2D Tkinter desktop application (no browser required)',
       content: atlasAppPy,
+    },
+    {
+      path: 'python/atlas_3d.py',
+      language: 'python',
+      description: 'Native Python 3D MuJoCo physics simulator (pip install mujoco)',
+      content: atlas3dPy,
+    },
+    {
+      path: 'run_atlas.bat',
+      language: 'batch',
+      description: 'Windows launcher for 2D ATLAS Python desktop app',
+      content: runAtlasBat,
+    },
+    {
+      path: 'run_atlas.sh',
+      language: 'bash',
+      description: 'Linux/macOS launcher for 2D ATLAS Python desktop app',
+      content: runAtlasSh,
+    },
+    {
+      path: 'run_atlas_3d.bat',
+      language: 'batch',
+      description: 'Windows launcher for 3D MuJoCo ATLAS simulator',
+      content: runAtlas3dBat,
+    },
+    {
+      path: 'run_atlas_3d.sh',
+      language: 'bash',
+      description: 'Linux/macOS launcher for 3D MuJoCo ATLAS simulator',
+      content: runAtlas3dSh,
     },
     {
       path: 'python/atlas_core.py',
