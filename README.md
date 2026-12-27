@@ -16,7 +16,7 @@ Run everything locally in **Python** on your laptop and directly on your **Raspb
 - **`hardware/`** — ESP32 firmware (`esp32_pid_cytron.ino`) and wiring/calibration guide (`WIRING_AND_SETUP.md`)
 - **`pi5_setup.sh`** — One-shot Ubuntu 24.04 + ROS 2 Jazzy installer & `colcon build` script
 
-> **Note:** `src/` only exists to power the optional browser preview / ZIP exporter hosted in this workspace. For laptop simulation, Raspberry Pi 5, and ESP32, use `python/`, `ros2_ws/`, `hardware/`, and `pi5_setup.sh` directly.
+> **Languages:** All robotics, simulation, and hardware code is **Python**, **C++ (Arduino ESP32)**, **YAML/XML/URDF/SDF**, and **Shell**. `src/` only exists for the optional hosted browser preview / ZIP exporter and is excluded from GitHub language stats via `.gitattributes`.
 
 ## Quick Start
 
