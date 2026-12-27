@@ -1,0 +1,7 @@
+# Exclude optional web preview wrapper from GitHub language statistics.
+# Local laptop simulation, Raspberry Pi 5 ROS 2, and ESP32 code live in
+# python/, ros2_ws/, and hardware/.
+src/** linguist-vendored
+vite.config.ts linguist-vendored
+index.html linguist-vendored
+tsconfig.json linguist-vendored
