@@ -1,50 +1,36 @@
-# ATLAS Simulation (atlas_description)
+# ATLAS — Autonomous Robot (Python Simulator + ROS 2 Pi 5 + ESP32)
 
-A simulated ATLAS robot in Gazebo. It has the same connections as the real robot,
-so SLAM, Nav2 and firmware testing can all be done without hardware.
+Run everything locally in **Python** on your laptop and directly on your **Raspberry Pi 5 + ESP32** — no web browser needed.
 
-## What you need
-Ubuntu 24.04 with ROS 2 Jazzy, then:
+## Repository Layout
+- **`python/`** — Standalone desktop simulators (pure Python):
+  - `atlas_3d.py` — Single-window 3D MuJoCo physics simulator (`pip install mujoco`)
+  - `atlas_app.py` — 2D Tkinter simulator (zero external dependencies)
+  - `atlas_core.py`, `atlas_worlds.py`, `atlas_character.py`, `atlas_start_finish_sim.py`
+  - Launchers: `run_atlas_3d.bat` / `.sh` and `run_atlas.bat` / `.sh`
+- **`ros2_ws/src/`** — Ready-to-build ROS 2 Jazzy workspace for Raspberry Pi 5:
+  - `atlas_description/` — URDF/Xacro, Gazebo SDF worlds, `ros_gz_bridge` config
+  - `atlas_slam/` — SLAM Toolbox config & launch
+  - `atlas_navigation/` — Nav2 config, real robot bringup (`real_robot_bringup.launch.py`), and `real_robot_nav.launch.py`
+  - `atlas_firmware_test/` — `esp32_serial_bridge.py`, `fake_esp32_node.py`, `wander_search_node.py`, `lidar_follow_node.py`, plus ESP32 firmware
+- **`hardware/`** — ESP32 firmware (`esp32_pid_cytron.ino`) and wiring/calibration guide (`WIRING_AND_SETUP.md`)
+- **`pi5_setup.sh`** — One-shot Ubuntu 24.04 + ROS 2 Jazzy installer & `colcon build` script
 
-    sudo apt install -y ros-jazzy-ros-gz ros-jazzy-xacro ros-jazzy-robot-state-publisher python3-colcon-common-extensions git
+> **Note:** `src/` only exists to power the optional browser preview / ZIP exporter hosted in this workspace. For laptop simulation, Raspberry Pi 5, and ESP32, use `python/`, `ros2_ws/`, `hardware/`, and `pi5_setup.sh` directly.
 
-## Set up (only once)
+## Quick Start
 
-    mkdir -p ~/atlas_ws/src && cd ~/atlas_ws/src
-    git clone https://github.com/STANE22/atlas_description.git
-    cd ~/atlas_ws
-    colcon build --packages-select atlas_description
-    echo "source ~/atlas_ws/install/setup.bash" >> ~/.bashrc
+### 1. Run the 3D Simulator on Windows / Linux / macOS
+```bash
+pip install mujoco
+python python/atlas_3d.py
+```
+(Or double-click `run_atlas_3d.bat` on Windows.)
 
-Close the terminal and open a new one.
-
-## Run
-Terminal 1 (leave it running):
-
-    ros2 launch atlas_description sim.launch.py
-
-Terminal 2 (drive it: i forward, comma back, j left, l right, q quit):
-
-    python3 ~/atlas_ws/src/atlas_description/atlas_teleop.py
-
-To stop: press q, then Ctrl+C in terminal 1.
-
-## What the robot gives you
-| Topic | Type | Direction |
-|---|---|---|
-| /cmd_vel | geometry_msgs/Twist | you send speed commands in |
-| /odom | nav_msgs/Odometry | robot sends position out |
-| /scan | sensor_msgs/LaserScan | robot sends lidar data out |
-| /tf, /joint_states, /clock | | robot sends out |
-
-Frames: odom -> base_link -> lidar_link (plus wheels and casters).
-Lidar: 360 points, 10 Hz, range 0.15 to 12 m (like the RPLIDAR A1M8).
-
-## Who uses what
-- SLAM: uses /scan and /odom, builds a map.
-- Nav2: uses /scan, /odom and the map, sends /cmd_vel.
-- Firmware testing: the real ESP32 must do the same job: take /cmd_vel, give back /odom.
-
-## Robot size (placeholders until the chassis kit arrives)
-Body 0.26 x 0.18 x 0.05 m, wheel radius 0.0325 m, wheel gap 0.22 m,
-lidar 0.10 m above the wheel axle. Edit urdf/atlas.urdf.xacro to change.
+### 2. Deploy Directly to Raspberry Pi 5 (No ZIP Download Needed)
+```bash
+git clone <your-repo-url>
+cd <repo-folder>
+chmod +x pi5_setup.sh && ./pi5_setup.sh
+```
+See [`hardware/WIRING_AND_SETUP.md`](hardware/WIRING_AND_SETUP.md) for the exact ESP32 pinout, Amazon India default motor parameters (`JGB37-520 12V 1:30 11 PPR`, `65 mm` wheel, `220 mm` track, `MPU6050 0x68`), and launch commands.

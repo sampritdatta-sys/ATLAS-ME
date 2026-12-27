@@ -1,0 +1,64 @@
+<?xml version="1.0"?>
+<sdf version="1.9">
+  <world name="warehouse">
+    <physics name="1ms" type="ignored">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>
+
+    <light type="directional" name="sun">
+      <pose>0 0 10 0 0 0</pose>
+      <diffuse>0.9 0.9 0.9 1</diffuse>
+      <direction>-0.5 0.1 -0.9</direction>
+      <cast_shadows>true</cast_shadows>
+    </light>
+
+    <model name="ground">
+      <static>true</static>
+      <link name="link">
+        <collision name="c"><geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry></collision>
+        <visual name="v"><geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry>
+          <material><ambient>0.7 0.7 0.7 1</ambient><diffuse>0.7 0.7 0.7 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <model name="environment">
+      <static>true</static>
+      <link name="link">
+        <collision name="w_n"><pose>0.0 4.0 0.3500 0 0 0</pose><geometry><box><size>10.1 0.14 0.7</size></box></geometry></collision>
+        <visual name="w_n"><pose>0.0 4.0 0.3500 0 0 0</pose><geometry><box><size>10.1 0.14 0.7</size></box></geometry></visual>
+        <collision name="w_s"><pose>0.0 -4.0 0.3500 0 0 0</pose><geometry><box><size>10.1 0.14 0.7</size></box></geometry></collision>
+        <visual name="w_s"><pose>0.0 -4.0 0.3500 0 0 0</pose><geometry><box><size>10.1 0.14 0.7</size></box></geometry></visual>
+        <collision name="w_e"><pose>5.0 0.0 0.3500 0 0 0</pose><geometry><box><size>0.14 8.1 0.7</size></box></geometry></collision>
+        <visual name="w_e"><pose>5.0 0.0 0.3500 0 0 0</pose><geometry><box><size>0.14 8.1 0.7</size></box></geometry></visual>
+        <collision name="w_w"><pose>-5.0 0.0 0.3500 0 0 0</pose><geometry><box><size>0.14 8.1 0.7</size></box></geometry></collision>
+        <visual name="w_w"><pose>-5.0 0.0 0.3500 0 0 0</pose><geometry><box><size>0.14 8.1 0.7</size></box></geometry></visual>
+        <collision name="rack_1"><pose>-2.0 2.0 0.4500 0 0 0</pose><geometry><box><size>2.8 0.65 0.9</size></box></geometry></collision>
+        <visual name="rack_1"><pose>-2.0 2.0 0.4500 0 0 0</pose><geometry><box><size>2.8 0.65 0.9</size></box></geometry></visual>
+        <collision name="rack_2"><pose>2.0 2.0 0.4500 0 0 0</pose><geometry><box><size>2.8 0.65 0.9</size></box></geometry></collision>
+        <visual name="rack_2"><pose>2.0 2.0 0.4500 0 0 0</pose><geometry><box><size>2.8 0.65 0.9</size></box></geometry></visual>
+        <collision name="rack_3"><pose>-2.0 -2.0 0.4500 0 0 0</pose><geometry><box><size>2.8 0.65 0.9</size></box></geometry></collision>
+        <visual name="rack_3"><pose>-2.0 -2.0 0.4500 0 0 0</pose><geometry><box><size>2.8 0.65 0.9</size></box></geometry></visual>
+        <collision name="rack_4"><pose>2.0 -2.0 0.4500 0 0 0</pose><geometry><box><size>2.8 0.65 0.9</size></box></geometry></collision>
+        <visual name="rack_4"><pose>2.0 -2.0 0.4500 0 0 0</pose><geometry><box><size>2.8 0.65 0.9</size></box></geometry></visual>
+        <collision name="crate_1"><pose>3.4 0.2 0.2800 0 0 0</pose><geometry><box><size>0.65 0.65 0.56</size></box></geometry></collision>
+        <visual name="crate_1"><pose>3.4 0.2 0.2800 0 0 0</pose><geometry><box><size>0.65 0.65 0.56</size></box></geometry></visual>
+        <collision name="crate_2"><pose>-3.6 -0.3 0.2800 0 0 0</pose><geometry><box><size>0.55 0.55 0.56</size></box></geometry></collision>
+        <visual name="crate_2"><pose>-3.6 -0.3 0.2800 0 0 0</pose><geometry><box><size>0.55 0.55 0.56</size></box></geometry></visual>
+        <collision name="drum_1"><pose>-0.2 3.1 0.2800 0 0 0</pose><geometry><cylinder><radius>0.26</radius><length>0.56</length></cylinder></geometry></collision>
+        <visual name="drum_1"><pose>-0.2 3.1 0.2800 0 0 0</pose><geometry><cylinder><radius>0.26</radius><length>0.56</length></cylinder></geometry></visual>
+        <collision name="drum_2"><pose>0.5 -3.1 0.2800 0 0 0</pose><geometry><cylinder><radius>0.26</radius><length>0.56</length></cylinder></geometry></collision>
+        <visual name="drum_2"><pose>0.5 -3.1 0.2800 0 0 0</pose><geometry><cylinder><radius>0.26</radius><length>0.56</length></cylinder></geometry></visual>
+        <collision name="pillar_1"><pose>-4.2 3.2 0.4000 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>0.8</length></cylinder></geometry></collision>
+        <visual name="pillar_1"><pose>-4.2 3.2 0.4000 0 0 0</pose><geometry><cylinder><radius>0.25</radius><length>0.8</length></cylinder></geometry></visual>
+      </link>
+    </model>
+  </world>
+</sdf>

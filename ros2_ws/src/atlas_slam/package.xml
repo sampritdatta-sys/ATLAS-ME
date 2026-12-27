@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>atlas_slam</name>
+  <version>0.1.0</version>
+  <description>SLAM Toolbox configuration and maps for ATLAS</description>
+  <maintainer email="atlas@example.com">ATLAS Team</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <exec_depend>slam_toolbox</exec_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>
